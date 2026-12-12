@@ -12,8 +12,9 @@ export function Configurator({ cfg, onChange }: Props) {
       <div className="form-group">
         <h3>Ressourcen</h3>
         <div className="field-row">
-          <Field label="VMID" hint="leer = nächste freie">
+          <Field label="VMID" hint="leer = nächste freie" htmlFor="cfg-vmid">
             <input
+              id="cfg-vmid"
               type="text"
               inputMode="numeric"
               placeholder="auto"
@@ -21,8 +22,8 @@ export function Configurator({ cfg, onChange }: Props) {
               onChange={(e) => onChange({ vmid: e.target.value.replace(/[^0-9]/g, '') })}
             />
           </Field>
-          <Field label="VM-Name">
-            <input type="text" value={cfg.name} onChange={(e) => onChange({ name: e.target.value })} />
+          <Field label="VM-Name" htmlFor="cfg-name">
+            <input id="cfg-name" type="text" value={cfg.name} onChange={(e) => onChange({ name: e.target.value })} />
           </Field>
         </div>
         <Slider
@@ -55,19 +56,30 @@ export function Configurator({ cfg, onChange }: Props) {
           display={`${cfg.disk} GB`}
           onChange={(disk) => onChange({ disk })}
         />
-        <Field label="CPU-Typ" hint="„host“ löst viele Boot-Hänger">
-          <input type="text" value={cfg.cpuType} onChange={(e) => onChange({ cpuType: e.target.value })} />
+        <Field label="CPU-Typ" hint="„host“ löst viele Boot-Hänger" htmlFor="cfg-cpu">
+          <input
+            id="cfg-cpu"
+            type="text"
+            list="cpu-list"
+            value={cfg.cpuType}
+            onChange={(e) => onChange({ cpuType: e.target.value })}
+          />
+          <datalist id="cpu-list">
+            <option value="host" />
+            <option value="kvm64" />
+          </datalist>
         </Field>
       </div>
 
       <div className="form-group">
         <h3>Storage &amp; Netzwerk</h3>
         <div className="field-row">
-          <Field label="Storage" hint="leer = Auto">
+          <Field label="Storage" hint="leer = Auto-Erkennung" htmlFor="cfg-storage">
             <input
+              id="cfg-storage"
               type="text"
               list="storage-list"
-              placeholder="local-lvm"
+              placeholder="auto"
               value={cfg.storage}
               onChange={(e) => onChange({ storage: e.target.value })}
             />
@@ -77,11 +89,12 @@ export function Configurator({ cfg, onChange }: Props) {
               <option value="local" />
             </datalist>
           </Field>
-          <Field label="Bridge" hint="leer = vmbr0">
+          <Field label="Bridge" hint="leer = Auto-Erkennung" htmlFor="cfg-bridge">
             <input
+              id="cfg-bridge"
               type="text"
               list="bridge-list"
-              placeholder="vmbr0"
+              placeholder="auto"
               value={cfg.bridge}
               onChange={(e) => onChange({ bridge: e.target.value })}
             />
@@ -118,8 +131,9 @@ export function Configurator({ cfg, onChange }: Props) {
           ]}
           onChange={(variant) => onChange({ variant })}
         />
-        <Field label="Eigene Image-URL" hint="schlägt die Variante immer; file:/// für lokal">
+        <Field label="Eigene Image-URL" hint="schlägt die Variante immer; file:/// für lokal" htmlFor="cfg-image">
           <input
+            id="cfg-image"
             type="text"
             placeholder="https://… .bin.zip oder file:///var/tmp/…"
             value={cfg.imageUrl}
@@ -149,8 +163,9 @@ export function Configurator({ cfg, onChange }: Props) {
         </div>
         <Segmented<Vga>
           label="Grafik"
-          hint="none nur für GPU-Passthrough"
+          hint={cfg.headless ? 'Headless erzwingt „none“' : 'none nur für GPU-Passthrough'}
           value={cfg.vga}
+          disabled={cfg.headless}
           options={[
             { value: 'std', label: 'std' },
             { value: 'virtio', label: 'virtio' },
@@ -171,8 +186,9 @@ export function Configurator({ cfg, onChange }: Props) {
           />
           <Toggle
             label="Serielle Konsole"
-            desc="Kernel-Log per „qm terminal VMID“ mitlesen"
-            checked={cfg.serialConsole}
+            desc={cfg.headless ? 'Wird durch den Headless-Modus erzwungen (aktiv)' : 'Kernel-Log per „qm terminal VMID“ mitlesen'}
+            checked={cfg.serialConsole || cfg.headless}
+            disabled={cfg.headless}
             onChange={(serialConsole) => onChange({ serialConsole })}
           />
           <Toggle

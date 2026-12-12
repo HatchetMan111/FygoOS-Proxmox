@@ -14,6 +14,11 @@ async function copyText(text: string): Promise<boolean> {
     ta.style.opacity = '0'
     document.body.appendChild(ta)
     ta.select()
+    try {
+      ta.setSelectionRange(0, ta.value.length)
+    } catch {
+      /* ältere Browser ohne setSelectionRange */
+    }
     let ok = false
     try {
       ok = document.execCommand('copy')
@@ -28,26 +33,40 @@ async function copyText(text: string): Promise<boolean> {
 interface Props {
   text: string
   label?: string
+  disabled?: boolean
+  disabledTitle?: string
 }
 
-export function CopyButton({ text, label = 'Kopieren' }: Props) {
-  const [copied, setCopied] = useState(false)
+export function CopyButton({ text, label = 'Kopieren', disabled, disabledTitle }: Props) {
+  const [state, setState] = useState<'idle' | 'ok' | 'fail'>('idle')
   const timer = useRef<number | undefined>(undefined)
 
   useEffect(() => () => window.clearTimeout(timer.current), [])
 
-  const onClick = async () => {
-    if (await copyText(text)) {
-      setCopied(true)
-      window.clearTimeout(timer.current)
-      timer.current = window.setTimeout(() => setCopied(false), 2000)
-    }
+  const flash = (s: 'ok' | 'fail') => {
+    setState(s)
+    window.clearTimeout(timer.current)
+    timer.current = window.setTimeout(() => setState('idle'), 2000)
   }
 
+  const onClick = async () => {
+    flash((await copyText(text)) ? 'ok' : 'fail')
+  }
+
+  const cls = state === 'idle' ? 'btn-copy' : `btn-copy ${state}`
+  const text2 = disabled ? 'Blockiert' : state === 'ok' ? 'Kopiert' : state === 'fail' ? 'Fehlgeschlagen' : label
+
   return (
-    <button type="button" className={copied ? 'btn-copy ok' : 'btn-copy'} onClick={onClick}>
-      {copied ? <IconCheck /> : <IconCopy />}
-      <span>{copied ? 'Kopiert' : label}</span>
+    <button
+      type="button"
+      className={cls}
+      onClick={onClick}
+      disabled={disabled}
+      title={disabled ? disabledTitle : undefined}
+      aria-disabled={disabled || undefined}
+    >
+      {state === 'ok' ? <IconCheck /> : <IconCopy />}
+      <span>{text2}</span>
     </button>
   )
 }

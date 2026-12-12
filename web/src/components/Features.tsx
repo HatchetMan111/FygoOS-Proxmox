@@ -17,11 +17,11 @@ const FEATURES = [
   },
   {
     title: 'Serial-Console-Debug',
-    text: 'Optional console=ttyS0,115200n8 in alle syslinux-Appends (idempotent) + serial0 – Kernel-Log live per qm terminal.',
+    text: 'Optional console=tty0 + ttyS0 in grub.cfg und syslinux (idempotent) + serial0 – Kernel-Log parallel im noVNC und per qm terminal. Ein Boot-Watch liest nach dem Start 60 s mit und wertet aus.',
   },
   {
-    title: 'Idempotent & ehrlich',
-    text: 'Nächste freie VMID, Abbruch statt Überschreiben, --dry-run, GPT-Backup-Fix nach Resize – und jeder Fehler nennt Befehl, Zeile und Exit-Code.',
+    title: 'Doctor statt Neuinstallation',
+    text: 'Nächste freie VMID, Abbruch statt Überschreiben, --dry-run – und hängt eine fertige VM, prüft und repariert --doctor sie in-place (inkl. Kernel-Log-Auswertung mit fertigen Fix-Befehlen).',
   },
 ]
 

@@ -1,7 +1,7 @@
 # FygoOS auf Proxmox – Einzeiler-Installation (Community-Scripts-Stil, VM)
 
 > Upstream: `https://fygonas.com/open-source` (FygoOS, ehem. FydeOS – nur Kernel-Source publiziert) + Images von `https://fydeos.io/download/` bzw. `https://fygonas.com/download`.
-> Dieses Repo enthält **nur den Proxmox-Installer** (`install/fygoos.sh`). Die Methode folgt dem Forum-Thread `https://forum.proxmox.com/threads/install-fydeos-in-proxmox-ve.149345/` (Post #10, justinclift): `.img.xz` laden → `xz -d` → `qm disk import` → als SATA einhängen.
+> Dieses Repo enthält **nur den Proxmox-Installer** (`install/fygoos.sh`) plus die Web-UI (`web/`). Die Methode folgt dem Forum-Thread `https://forum.proxmox.com/threads/install-fydeos-in-proxmox-ve.149345/` (Post #10, justinclift): Image (v23 `.bin.zip` oder v18 `.img.xz`) laden → entpacken → `qm disk import` → als SATA einhängen.
 > Läuft vollständig lokal, keine Cloud nötig.
 
 ## Web-UI: Installer-Konfigurator
@@ -29,11 +29,11 @@ Anpassungen (VMID immer **nächste freie**, außer gesetzt):
 bash fygoos.sh --yes   # keine Rückfragen (unattended, Defaults/ENV/Flags)
 ```
 
-Ohne `--yes` fragt das Script am Terminal alles ab (Community-Scripts-Stil, Enter = Default): VMID, Name, vCPU, **RAM**, **Disk**, Storage, Bridge, Variante, NIC — vorher zeigt es die **Thin-Pool-Füllstände** (`Data% über ~85% = kritisch`, Lehre aus einem vollgelaufenen `pve/data`) und den Bedarf (`${DISK} GB Thin-Volume + ~8 GB Download-Cache). Mit `n` bei „Installieren?" brichst du ohne Änderung ab. Ohne TTY (z. B. Curie-Pipe) läuft es automatisch mit Defaults weiter.
+Ohne `--yes` fragt das Script am Terminal alles ab (Community-Scripts-Stil, Enter = Default): VMID, Name, vCPU, **RAM**, **Disk**, Storage, Bridge, Variante, NIC, Boot-Disk, Firmware, Grafik, serielle Konsole und Headless — vorher zeigt es die **Thin-Pool-Füllstände** (`Data% über ~85% = kritisch`, Lehre aus einem vollgelaufenen `pve/data`) und den Bedarf (32 GB Thin-Volume als Default + ~8 GB Download-Cache). Mit `n` bei „Installieren?" brichst du ohne Änderung ab. Ohne TTY (z. B. curl-Pipe) läuft es automatisch mit Defaults weiter.
 
 ```bash
-VMID=200 CORES=4 RAM=8192 DISK=64 IMAGE_URL=https://download.fydeos.io/<aktuelles>-img.xz bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/FygoOS-Proxmox/main/install/fygoos.sh)"
-bash fygoos.sh --vmid 200 --cores 4 --memory 8192 --disk 64 --storage local-lvm --bridge vmbr0 --image-url https://...
+VMID=200 CORES=4 RAM=8192 DISK=64 bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/FygoOS-Proxmox/main/install/fygoos.sh)"
+bash fygoos.sh --vmid 200 --cores 4 --memory 8192 --disk 64 --storage local-lvm --bridge vmbr0 --image-url https://download.fydeos.io/PFAD/zu/image.bin.zip
 bash fygoos.sh --dry-run   # ändert nichts, zeigt nur qm-Befehle
 bash fygoos.sh --debug     # = bash -x, komplette Fehlermeldungskette + Log unter /tmp/fygoos-install-*.log
 bash fygoos.sh --no-start  # nur anlegen, nicht starten
@@ -50,13 +50,13 @@ bash fygoos.sh --no-start  # nur anlegen, nicht starten
 | VMID | immer die **nächste freie ID** (`pvesh get /cluster/nextid`), außer `--vmid` gesetzt |
 | BIOS / Disk | UEFI (`ovmf` + efidisk **ohne** Secure-Boot-Keys: `pre-enrolled-keys=0`, FydeOS-GRUB ist unsigniert), Bootdisk `sata0`, `onboot: 1` (reboot-sicher) |
 
-Das Skript (`set -euo pipefail`, `trap ERR` mit Befehl+Zeile+Exit-Code):
-1. prüft root/`qm`/`pvesh`/`pvesm`/`xz`, nimmt die nächste freie VMID, erkennt Storage (`local-lvm` > `local-zfs` > `local`) und Bridge (`vmbr0`),
-2. löst die Variante auf (`auto` per `lscpu`: AMD→`apu`, Intel→`iris`; eigene `--image-url` gewinnt immer) und prüft die URL per Preflight **vor** `qm create`,
-3. erstellt die VM (`ostype l26`, `cpu host`, UEFI+efidisk, VirtIO-Net, `vga std`, Guest-Agent aus, `onboot: 1`),
-4. lädt das Image (`.img.xz` per `xz -d`, `.bin.zip` per `unzip`), importiert per `qm disk import`, hängt als `sata0` mit `boot order=sata0` ein, erweitert auf Zielgröße,
-5. **GRUB-/syslinux-Tweak** (Default an, `--no-grub-tweak` zum Abschalten): mappt die ESP per `kpartx`, sichert `grub.cfg` + `syslinux/*.cfg` (`*.orig`) und ersetzt `i915.modeset=1` durch `i915.modeset=0 nomodeset` (QEMU hat keine Intel-GPU; dm-verity bleibt unangetastet – der syslinux-Teil ist der SeaBIOS-Bootpfad) – best-effort, bricht die Installation bei Fehlern nicht ab. Fehlendes `kpartx` (multipath-tools) wird vor der VM-Erstellung automatisch nachinstalliert, damit der Tweak nie still übersprungen wird,
-6. verifiziert `qm config` (Bootdisk + onboot) und `qm status` (running), sucht bis 90 s per ARP die DHCP-IP, liest mit **Boot-Watch** 60 s Kernel-Log seriell ein und wertet es aus (nur mit `SERIAL_CONSOLE=1`) – bekannte Fehlermuster bekommen die Fix-Befehle direkt ins Terminal gedruckt.
+Das Skript (`set -euo pipefail`, `trap ERR` mit Befehl+Zeile+Exit-Code) installiert fehlende Helfer (`curl`/`xz`/`unzip`/`kpartx`/`sgdisk`/`socat`) bei Bedarf automatisch per apt nach:
+1. prüft root/`qm`/`pvesh`/`pvesm`, nimmt die nächste freie VMID, erkennt Storage (`local-lvm` > `local-zfs` > `local`) und Bridge (`vmbr0`),
+2. löst die Variante auf (`auto` per `lscpu`: AMD→`apu`, Celeron/Pentium→`slim`, sonst Intel→`iris`; eigene `--image-url` gewinnt immer) und prüft die URL per Preflight **vor** `qm create` (`file://`-Pfade werden im Dateisystem geprüft),
+3. **lädt und entpackt das Image vor der VM-Erstellung** (`.bin.zip` per `unzip` mit SHA-256-Hartprüfung, `.img.xz` per `xz -d` mit `xz -t`, unkomprimierte `.img/.raw/.bin` direkt) – ein kaputter Download hinterlässt keine VM-Leiche,
+4. erstellt die VM (`ostype l26`, `cpu host`, UEFI+efidisk ohne Secure-Boot-Keys, Netz je nach `--nic`, `vga std`, Guest-Agent aus, `onboot: 1`) und importiert die Disk per `qm disk import` als Bootdisk (Default `sata0`, Boot-Order gesetzt, auf Zielgröße erweitert),
+5. **GRUB-/syslinux-Tweak** (Default an, `--no-grub-tweak` zum Abschalten): mappt die ESP per `kpartx` **gerätespezifisch** (kein globales `blkid`-Greppen – keine fremde EFI-Partition wird getroffen), sichert `grub.cfg` + `syslinux/*.cfg` als `*.orig` (ohne Überschreiben) und ersetzt `i915.modeset=1` durch `i915.modeset=0 nomodeset` (QEMU hat keine Intel-GPU; dm-verity bleibt unangetastet – der syslinux-Teil ist der SeaBIOS-Bootpfad) – best-effort, bricht die Installation bei Fehlern nicht ab; der tatsächliche Patch-Status steht in der Schlussbilanz,
+6. verifiziert `qm config` (Bootdisk vorhanden; `onboot` wird bei Fehlen nachgesetzt statt nur behauptet) und `qm status` (running), sucht bis 90 s per ARP die DHCP-IP, liest mit **Boot-Watch** 60 s Kernel-Log seriell ein und wertet es aus (nur mit `SERIAL_CONSOLE=1`) – bekannte Fehlermuster bekommen die Fix-Befehle direkt ins Terminal gedruckt.
 
 ## Kernel hängt? Serial-Console-Debug
 
@@ -84,7 +84,7 @@ Der Doctor prüft `memory` (Fix: 8192), `efidisk0`-Secure-Boot-Keys, `serial0`, 
 bash fygoos.sh --headless   # oder HEADLESS=1 ... (auch in den Prompts als Frage)
 ```
 
-Setzt `VGA=none` + `SERIAL_CONSOLE=1`: kein noVNC-Bild (bleibt schwarz — normal!), Zugriff per `qm terminal <VMID>`, SSH sobald Netz oben und `sshd` läuft. Hinweis: FygoOS kennt offiziell keinen Server-Modus — das ist Desktop-OS ohne Grafikkarte. Ob `sshd` läuft und welche Zugangsdaten gelten, zeigt der erste Boot per `qm terminal`.
+Setzt `VGA=none` + `SERIAL_CONSOLE=1` (die serielle Konsole und der Boot-Watch laufen dadurch automatisch mit): kein noVNC-Bild (bleibt schwarz — normal!), Zugriff per `qm terminal <VMID>`, SSH sobald Netz oben und `sshd` läuft. Hinweis: FygoOS kennt offiziell keinen Server-Modus — das ist Desktop-OS ohne Grafikkarte. Ob `sshd` läuft und welche Zugangsdaten gelten, zeigt der erste Boot per `qm terminal`. Fährt die VM nicht hoch: `bash fygoos.sh --doctor --vmid <ID> --fix`.
 
 ## Neu installieren / Variante wechseln (ohne Altlasten)
 
@@ -92,13 +92,13 @@ Setzt `VGA=none` + `SERIAL_CONSOLE=1`: kein noVNC-Bild (bleibt schwarz — norma
 qm stop <ID> && qm destroy <ID> --purge   # alte VM weg (spart Thin-Pool-Platz)
 VARIANT=auto NIC=e1000 VGA=virtio BIOS=seabios bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/FygoOS-Proxmox/main/install/fygoos.sh)"
 # VARIANT: auto (Default, lscpu: AMD→apu, Celeron/Pentium→slim, Intel→iris) | apu | iris | slim | legacy
-#          slim/legacy haben keinen Direkt-Link → .bin.zip manuell laden, scp nach /var/tmp,
+#          nur legacy hat keinen Direkt-Link → .bin.zip manuell laden, scp nach /var/tmp,
 #          dann IMAGE_URL=file:///var/tmp/<datei>.bin.zip ...
 # GRUB-Tweak abschalten: GRUB_TWEAK=0 ...  bzw.  bash fygoos.sh --no-grub-tweak
 # Weitere Wege: --boot-disk sata|virtio|scsi, --bios ovmf|seabios, --serial-console (Kernel-Log)
 ```
 
-Erwartete Schlussausgabe (Beispiel):
+Erwartete Schlussausgabe (Beispiel; BRIDGE/BOOT_DISK/BIOS/VGA je nach Optionen):
 
 ```text
 [OK] Bootdisk sata0 vorhanden.
@@ -107,11 +107,20 @@ Erwartete Schlussausgabe (Beispiel):
 
 ════════════════ FYGOOS VM ERSTELLT ════════════════
   VM       : 100 (fygoos) – 4 vCPU (host) / 8192 MB / 32G
-  Storage  : local-lvm (Bootdisk + Boot-Order je nach --boot-disk, BIOS je nach --bios, onboot=1)
+  Storage  : local-lvm (sata0, Boot order=sata0, BIOS=ovmf, onboot: gesetzt (reboot-sicher))
+  IP       : <noch keine – Konsole: Proxmox-WebUI -> VM 100 -> noVNC>   (oder die per ARP gefundene IP)
+  Zugriff  : KEINE Web-UI (FygoOS ist ein Desktop-OS!) – Zugriff über noVNC-Konsole
   Starten  : qm start 100     Stoppen: qm stop 100     Konfig: qm config 100
-  Konsole  : Proxmox-WebUI -> VM 100 -> Konsole (noVNC). Erster Boot dauert Minuten.
-  ...
+  GRUB-Tweak: nomodeset aktiv (Nx gepatcht, .orig-Backup)
+  Log      : /tmp/fygoos-install-…log
+
+  ── WAS NUN? (erster Boot) ──
+  1) Konsole öffnen …   2) Diagnose: bash fygoos.sh --doctor --vmid 100 --fix   …
+  Deinstall: qm stop 100 && qm destroy 100 --purge
+═════════════════════════════════════════════════════
 ```
+
+Mit `--dry-run` lautet die Überschrift stattdessen „FYGOOS VM – DRY-RUN (nichts geändert)" – die Bilanz behauptet dann keine erstellte VM.
 
 ## Wichtig: Grafik / Boot hängt (bekannt aus dem Forum)
 
@@ -135,18 +144,20 @@ qm status $VM   # erwartet: status: running
 ## Update / Deinstall
 
 ```bash
-bash fygoos.sh --vmid 100 --image-url https://.../neues.img.xz   # Update: neue VM aus neuem Image (In-Place-Upgrade gibt es nicht)
+bash fygoos.sh --vmid 100 --image-url https://download.fydeos.io/PFAD/neues-image.bin.zip   # Update: neue VM aus neuem Image (In-Place-Upgrade gibt es nicht)
 qm stop 100 && qm destroy 100 --purge                            # Deinstall
 ```
 
 ## Debugging
 
-- Jeder Fehler gibt Befehl + Zeile + Exit-Code aus, Voll-Log unter `/tmp/fygoos-install-*.log`.
+- Jeder Fehler gibt Befehl + Zeile + Exit-Code aus, Voll-Log unter `/tmp/fygoos-install-*.log`. Wurde die VM schon angelegt, nennt die Fehlermeldung auch den Aufräum- bzw. Doctor-Befehl.
 - `bash fygoos.sh --debug` für `bash -x`-Trace.
-- Häufig: falsche Image-Variante (apu vs intel), SeaBIOS statt OVMF, `cpu: kvm64` statt `host`, zu wenig RAM.
+- Bestehende VM klemmt? `bash fygoos.sh --doctor --vmid <ID>` (nur prüfen) bzw. `--fix` (reparieren + Kernel-Log auswerten) — siehe oben.
+- Häufig: falsche Image-Variante (apu vs iris/slim), SeaBIOS statt OVMF, `cpu: kvm64` statt `host`, zu wenig RAM.
 
 ## Dateien
 
 - `install/fygoos.sh` – Proxmox-Einzeiler (Host, root).
 - `web/` – React+Vite-Installer-Konfigurator (GitHub Pages, deploy per Workflow).
 - `.github/workflows/pages.yml` – baut `web/` und deployt nach GitHub Pages.
+- `.github/workflows/shellcheck.yml` – `bash -n` + Shellcheck für `install/fygoos.sh` bei jedem Push.

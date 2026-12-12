@@ -14,7 +14,8 @@ export default function App() {
   const patch = (p: Partial<FygoConfig>) => setCfg((c) => ({ ...c, ...p }))
   const pickVariant = (v: Variant) => {
     patch({ variant: v })
-    document.getElementById('konfigurator')?.scrollIntoView({ behavior: 'smooth' })
+    const reduce = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+    document.getElementById('konfigurator')?.scrollIntoView({ behavior: reduce ? 'auto' : 'smooth' })
   }
 
   return (

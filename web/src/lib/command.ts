@@ -25,7 +25,7 @@ function envEntries(cfg: FygoConfig): EnvEntry[] {
   if (cfg.variant !== DEFAULTS.variant) push('VARIANT', cfg.variant)
   if (cfg.bios !== DEFAULTS.bios) push('BIOS', cfg.bios)
   if (cfg.bootDisk !== DEFAULTS.bootDisk) push('BOOT_DISK', cfg.bootDisk)
-  if (cfg.vga !== DEFAULTS.vga) push('VGA', cfg.vga)
+  if (!cfg.headless && cfg.vga !== DEFAULTS.vga) push('VGA', cfg.vga) // Headless erzwingt VGA=none im Script
   if (!cfg.grubTweak) push('GRUB_TWEAK', '0')
   if (cfg.serialConsole && !cfg.headless) push('SERIAL_CONSOLE', '1') // --headless erzwingt seriell eh
   if (cfg.headless) push('HEADLESS', '1')
@@ -35,15 +35,16 @@ function envEntries(cfg: FygoConfig): EnvEntry[] {
   return pairs
 }
 
-function quoteEnvValue(value: string): string {
-  return /[\s"'\\$]/.test(value) ? `"${value.replace(/(["\\$])/g, '\\$1')}"` : value
+function quoteShellValue(value: string): string {
+  // Backtick mitsichern: in Doppelquotes wäre `cmd` sonst Command-Substitution
+  return /[\s"'\\$`]/.test(value) ? `"${value.replace(/(["\\$`])/g, '\\$1')}"` : value
 }
 
 /** Einzeiler-Stil: ENV-Zuweisungen + bash -c "$(wget ...)" – läuft direkt auf dem Host. */
 export function buildEnvCommand(cfg: FygoConfig): string {
   const pairs = envEntries(cfg)
   if (pairs.length === 0) return ONE_LINER
-  const lines = pairs.map(([k, v]) => `${k}=${quoteEnvValue(v)} \\`)
+  const lines = pairs.map(([k, v]) => `${k}=${quoteShellValue(v)} \\`)
   lines.push(ONE_LINER)
   return lines.join('\n')
 }
@@ -65,7 +66,7 @@ function flagEntries(cfg: FygoConfig): FlagEntry[] {
   if (cfg.variant !== DEFAULTS.variant) push('--variant', cfg.variant)
   if (cfg.bios !== DEFAULTS.bios) push('--bios', cfg.bios)
   if (cfg.bootDisk !== DEFAULTS.bootDisk) push('--boot-disk', cfg.bootDisk)
-  if (cfg.vga !== DEFAULTS.vga) push('--vga', cfg.vga)
+  if (!cfg.headless && cfg.vga !== DEFAULTS.vga) push('--vga', cfg.vga) // Headless erzwingt VGA=none im Script
   if (!cfg.grubTweak) push('--no-grub-tweak')
   if (cfg.serialConsole && !cfg.headless) push('--serial-console') // --headless erzwingt seriell eh
   if (cfg.headless) push('--headless')
@@ -76,7 +77,7 @@ function flagEntries(cfg: FygoConfig): FlagEntry[] {
 }
 
 function quoteFlagValue(value: string): string {
-  return /[\s"'\\$]/.test(value) ? `"${value.replace(/(["\\$])/g, '\\$1')}"` : value
+  return quoteShellValue(value)
 }
 
 /** Lokaler Stil: Repo geklont, bash fygoos.sh mit Flags. */
@@ -132,6 +133,9 @@ export function computeHints(cfg: FygoConfig): Hint[] {
   }
   if (cfg.headless) {
     add('info', 'Headless: noVNC bleibt schwarz (normal!). Zugriff per „qm terminal VMID“ bzw. SSH, sobald sshd läuft.')
+    if (cfg.vga !== 'none') {
+      add('warn', 'Headless erzwingt VGA=none – die Grafik-Auswahl oben wird ignoriert (kein VGA-Wert im Befehl).')
+    }
   } else if (cfg.serialConsole) {
     add('info', 'Kernel-Log live mitlesen: qm terminal VMID (beenden mit Strg+O).')
   }

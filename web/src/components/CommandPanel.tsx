@@ -17,6 +17,8 @@ export function CommandPanel({ cfg }: { cfg: FygoConfig }) {
   const errors = hints.filter((h) => h.level === 'error')
   const rest = hints.filter((h) => h.level !== 'error')
 
+  const blocked = errors.length > 0
+
   return (
     <aside className="panel">
       <div className="terminal">
@@ -25,13 +27,16 @@ export function CommandPanel({ cfg }: { cfg: FygoConfig }) {
             <i /> <i /> <i />
           </span>
           <span className="term-title">{tab === 'env' ? 'proxmox-host — root' : 'fygoos.sh (lokal)'}</span>
-          <CopyButton text={command} />
+          <CopyButton
+            text={command}
+            disabled={blocked}
+            disabledTitle="Erst den Blocker oben beheben – dieser Befehl wäre kaputt"
+          />
         </div>
-        <div className="tabs" role="tablist" aria-label="Befehls-Stil">
+        <div className="tabs" role="group" aria-label="Befehls-Stil">
           <button
             type="button"
-            role="tab"
-            aria-selected={tab === 'env'}
+            aria-pressed={tab === 'env'}
             className={tab === 'env' ? 'tab on' : 'tab'}
             onClick={() => setTab('env')}
           >
@@ -39,8 +44,7 @@ export function CommandPanel({ cfg }: { cfg: FygoConfig }) {
           </button>
           <button
             type="button"
-            role="tab"
-            aria-selected={tab === 'flags'}
+            aria-pressed={tab === 'flags'}
             className={tab === 'flags' ? 'tab on' : 'tab'}
             onClick={() => setTab('flags')}
           >

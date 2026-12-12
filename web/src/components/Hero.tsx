@@ -8,7 +8,7 @@ export function Hero() {
         <span className="badge">Proxmox VE</span>
         <span className="badge">FydeOS/FygoOS v23.0-SP1</span>
         <span className="badge">UEFI/OVMF + efidisk</span>
-        <span className="badge">Bash · keine Abhängigkeiten</span>
+        <span className="badge">Bash · Tools werden auto-installiert</span>
       </div>
       <h1>
         FygoOS auf Proxmox VE<span className="accent">.</span> Ein Befehl.

@@ -272,6 +272,17 @@ a:hover {
   color: var(--ok);
   border-color: var(--ok);
 }
+.btn-copy.fail {
+  color: var(--err);
+  border-color: var(--err);
+}
+.btn-copy:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.btn-copy:disabled:hover {
+  border-color: var(--border);
+}
 
 /* ---------- Configurator ---------- */
 .config-grid {
@@ -375,6 +386,15 @@ input[type='text']:focus {
   background: linear-gradient(180deg, #ff8a33, var(--accent));
   color: #140a02;
 }
+.segmented.disabled {
+  opacity: 0.45;
+}
+.seg:disabled {
+  cursor: not-allowed;
+}
+.seg:disabled:hover {
+  color: var(--muted);
+}
 
 /* Slider */
 .slider-row {
@@ -391,6 +411,10 @@ input[type='range'] {
   background: linear-gradient(90deg, var(--accent) var(--fill, 50%), var(--border-soft) var(--fill, 50%));
   outline: none;
   cursor: pointer;
+}
+input[type='range']:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 5px;
 }
 input[type='range']::-webkit-slider-thumb {
   -webkit-appearance: none;
@@ -441,6 +465,13 @@ input[type='range']::-moz-range-thumb {
 }
 .toggle:hover {
   border-color: #344053;
+}
+.toggle:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.toggle:disabled:hover {
+  border-color: var(--border);
 }
 .toggle.on {
   border-color: rgba(255, 122, 26, 0.5);

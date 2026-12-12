@@ -3,16 +3,26 @@ import type { CSSProperties, ReactNode } from 'react'
 interface FieldProps {
   label: string
   hint?: string
+  htmlFor?: string
   children: ReactNode
 }
 
-export function Field({ label, hint, children }: FieldProps) {
+export function Field({ label, hint, htmlFor, children }: FieldProps) {
+  const text = (
+    <>
+      {label}
+      {hint && <em>{hint}</em>}
+    </>
+  )
   return (
     <div className="field">
-      <span className="field-label">
-        {label}
-        {hint && <em>{hint}</em>}
-      </span>
+      {htmlFor ? (
+        <label className="field-label" htmlFor={htmlFor}>
+          {text}
+        </label>
+      ) : (
+        <span className="field-label">{text}</span>
+      )}
       {children}
     </div>
   )
@@ -23,23 +33,26 @@ interface SegmentedProps<T extends string> {
   hint?: string
   value: T
   options: { value: T; label: string }[]
+  disabled?: boolean
   onChange: (v: T) => void
 }
 
-export function Segmented<T extends string>({ label, hint, value, options, onChange }: SegmentedProps<T>) {
+// Bewusst Toggle-Buttons (aria-pressed) statt Radio-Gruppe: Ohne Roving-Tabindex/
+// Pfeiltasten-Muster wäre role="radio" für Tastatur/Screenreader fehlerhaft.
+export function Segmented<T extends string>({ label, hint, value, options, disabled, onChange }: SegmentedProps<T>) {
   return (
     <div className="field">
       <span className="field-label">
         {label}
         {hint && <em>{hint}</em>}
       </span>
-      <div className="segmented" role="radiogroup" aria-label={label}>
+      <div className={disabled ? 'segmented disabled' : 'segmented'} role="group" aria-label={label}>
         {options.map((o) => (
           <button
             key={o.value}
             type="button"
-            role="radio"
-            aria-checked={value === o.value}
+            aria-pressed={value === o.value}
+            disabled={disabled}
             className={value === o.value ? 'seg on' : 'seg'}
             onClick={() => onChange(o.value)}
           >
@@ -87,15 +100,18 @@ interface ToggleProps {
   label: string
   desc?: string
   checked: boolean
+  disabled?: boolean
   onChange: (v: boolean) => void
 }
 
-export function Toggle({ label, desc, checked, onChange }: ToggleProps) {
+export function Toggle({ label, desc, checked, disabled, onChange }: ToggleProps) {
   return (
     <button
       type="button"
       role="switch"
       aria-checked={checked}
+      aria-label={label}
+      disabled={disabled}
       className={checked ? 'toggle on' : 'toggle'}
       onClick={() => onChange(!checked)}
     >

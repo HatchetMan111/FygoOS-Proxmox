@@ -65,7 +65,11 @@ qm start 100`}</Cmd>
       </Item>
 
       <Item summary="Kernel-Log mitlesen (Serial Console)">
-        <p>Mit Serial-Console hängt der Installer console=ttyS0,115200n8 an alle syslinux-Appends (idempotent):</p>
+        <p>
+          Mit Serial-Console hängt der Installer <code>console=tty0 console=ttyS0,115200n8</code> an die
+          Kernel-Zeilen in <code>grub.cfg</code> und an alle syslinux-Appends (idempotent) – das Log erscheint
+          dadurch im noVNC **und** per <code>qm terminal</code>:
+        </p>
         <Cmd>{`bash fygoos.sh --serial-console
 qm terminal 100     # Kernel-Log live (beenden: Strg+O)
 timeout 60 socat - UNIX-CONNECT:/var/run/qemu-server/100.serial   # nicht-interaktiv`}</Cmd>
@@ -78,7 +82,7 @@ timeout 60 socat - UNIX-CONNECT:/var/run/qemu-server/100.serial   # nicht-intera
       <Item summary="Neu installieren / Variante wechseln">
         <p>Ein In-Place-Upgrade gibt es nicht – neue VM aus neuem Image:</p>
         <Cmd>{`qm stop 100 && qm destroy 100 --purge   # spart Thin-Pool-Platz
-VARIANT=auto NIC=e1000 VGA=virtio BIOS=seabios bash -c "$(wget -qLO - \\
+VARIANT=iris NIC=e1000 bash -c "$(wget -qLO - \\
   https://raw.githubusercontent.com/HatchetMan111/FygoOS-Proxmox/main/install/fygoos.sh)"`}</Cmd>
       </Item>
 
