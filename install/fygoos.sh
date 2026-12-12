@@ -44,16 +44,15 @@ BRIDGE="${BRIDGE:-}"                   # leer = vmbr0 falls vorhanden, sonst ers
 NIC="${NIC:-virtio}"                   # virtio (Default) oder e1000 (Fallback falls FygoOS kein Netz bekommt)
 # Welche FydeOS-for-PC-Variante (Host-CPU/GPU passend wählen!):
 #   auto   = per lscpu erkennen (AMD -> apu, Celeron/Pentium -> slim, sonst Intel -> iris)
-#   apu    = AMD-Grafik (AMD- oder Intel-CPU ab ~2011 + AMD-GPU) – Direkt-Link v18
-#   iris   = Intel Modern (Intel Core 6.-14. Gen mit HD/UHD/Xe) – Direkt-Link v18
-#   slim   = Intel Slim (Celeron/Pentium ca. 2015-2019, z. B. J4105) – Direkt-Download
-#            per Google-Drive-ID (usercontent-Link, ohne Cookies), inkl. SHA-256-Prüfung
+#   apu    = AMD-Grafik (AMD- oder Intel-CPU ab ~2011 + AMD-GPU) – Direkt-Link v23, SHA-256-Prüfung
+#   iris   = Intel Modern (Intel Core 6.-14. Gen mit HD/UHD/Xe) – Direkt-Link v23, SHA-256-Prüfung
+#   slim   = Intel Slim (Celeron/Pentium ca. 2015-2019, z. B. J4105) – Direkt-Link v23, SHA-256-Prüfung
 #   legacy = Intel Legacy (Core 3.-5. Gen, supportet FydeOS nicht mehr) – KEIN Direkt-Link:
 #            .bin.zip manuell laden, per scp nach /var/tmp kopieren und per
 #            --image-url file:///var/tmp/<datei>.bin.zip übergeben.
-# Eigene URL schlägt die Tabelle immer: --image-url <URL> oder IMAGE_URL=<URL>.
-# Aktuelle Releases (v20+) sind .bin.zip via Drive/iCloud (nicht direkt ladbar) –
-# dafür eine .bin.zip-URL übergeben (wird per unzip entpackt) oder v18-.img.xz nehmen.
+# Eigene URL schlägt die Tabelle immer: --image-url <URL> oder IMAGE_URL=<URL> (auch file:///… lokal).
+# Aktuelle Images sind .bin.zip (werden per unzip entpackt); eigene .img.xz-URLs gehen per xz -d,
+# unkomprimierte .img/.raw/.bin werden direkt übernommen.
 VARIANT="${VARIANT:-auto}"
 IMAGE_URL="${IMAGE_URL:-}"
 CPU_TYPE="${CPU_TYPE:-host}"           # Forum: "host" löst viele Boot-Hänger
@@ -61,7 +60,7 @@ BIOS="${BIOS:-ovmf}"                   # ovmf (UEFI, Standard) oder seabios (Exp
 BOOT_DISK="${BOOT_DISK:-sata}"         # sata (Forum-bewährt) | virtio | scsi – OVMF sieht nicht jeden Controller als Boot-Device
 VGA="${VGA:-std}"                      # Falls schwarz: hinterher "qm set VMID --vga none" + GPU-Passthrough
 GRUB_TWEAK="${GRUB_TWEAK:-1}"          # 1 = i915.modeset=1 -> "i915.modeset=0 nomodeset" in ESP/grub.cfg (QEMU hat keine Intel-GPU; dm-verity bleibt unangetastet). 0 = ESP unverändert lassen.
-SERIAL_CONSOLE="${SERIAL_CONSOLE:-0}"  # 1 = Kernel-Log auf serielle Konsole (syslinux: console=ttyS0,115200n8 + qm serial0) – Debug per "qm terminal VMID". Standard aus.
+SERIAL_CONSOLE="${SERIAL_CONSOLE:-0}"  # 1 = Kernel-Log DOPPELT (console=tty0 + ttyS0 in grub.cfg/syslinux + qm serial0) – noVNC und "qm terminal VMID". Standard aus.
 HEADLESS="${HEADLESS:-0}"              # 1 = Server-Modus ohne Desktop: VGA=none + SERIAL_CONSOLE=1 (Zugriff per "qm terminal VMID" bzw. SSH). Kein noVNC-Bild!
 START="${START:-1}"                    # 1 = VM nach Erstellung starten, 0 = nur anlegen
 DRY_RUN="${DRY_RUN:-0}"                # 1 = nur Befehle zeigen
@@ -81,9 +80,35 @@ die()  {
   echo "[XX] $*" | tee -a "$LOG" >&2
   echo "[XX] Voll-Log: $LOG" | tee -a "$LOG" >&2
   echo "[XX] Tipp: DEBUG=1 bash fygoos.sh ...  (oder --debug) für bash -x Trace" | tee -a "$LOG" >&2
+  if [ "${VM_CREATED:-0}" = "1" ] && [ -n "${VMID:-}" ] && [ "${DOCTOR:-0}" != "1" ]; then
+    echo "[XX] VM $VMID wurde bereits angelegt. Aufräumen (falls nicht mehr gebraucht):" | tee -a "$LOG" >&2
+    echo "[XX]   qm stop $VMID && qm destroy $VMID --purge" | tee -a "$LOG" >&2
+    echo "[XX] Oder reparieren statt löschen: bash fygoos.sh --doctor --vmid $VMID --fix" | tee -a "$LOG" >&2
+  fi
   exit "${code:-1}"
 }
 trap 'die "Abbruch."' ERR
+
+VM_CREATED=0                     # für den Cleanup-Hinweis in die() (nur gesetzt, wenn qm create durchlief)
+ensure_pkg() { # ensure_pkg <tool> <paket> – installiert fehlende Tools automatisch per apt
+  local tool="$1" pkg="$2"
+  command -v "$tool" >/dev/null 2>&1 && return 0
+  if [ "${DRY_RUN:-0}" = "1" ]; then
+    warn "'$tool' fehlt – für einen echten Lauf: apt install $pkg (Dry-Run installiert nichts)."
+    return 1
+  fi
+  command -v apt-get >/dev/null 2>&1 || return 1
+  if apt-get install -y "$pkg" >>"$LOG" 2>&1; then
+    ok "'$tool' ($pkg) fehlte und wurde nachinstalliert."
+    return 0
+  fi
+  apt-get update -qq >>"$LOG" 2>&1 || true
+  if apt-get install -y "$pkg" >>"$LOG" 2>&1; then
+    ok "'$tool' ($pkg) fehlte und wurde nachinstalliert (nach apt-get update)."
+    return 0
+  fi
+  return 1
+}
 
 usage() { cat <<'EOF'
 FygoOS (ehem. FydeOS) als VM auf Proxmox VE – Einzeiler-Installer.
@@ -119,22 +144,29 @@ Storage, Bridge, Variante, NIC – Community-Scripts-Stil, Enter = Default).
 EOF
 }
 
+need_value() { # need_value <flag> <verbleibende $#> – verhindert "unbound variable" bei Flag ohne Wert
+  if [ "${2:-0}" -lt 2 ]; then
+    echo "[XX] Flag $1 braucht einen Wert (siehe --help)." >&2
+    exit 2
+  fi
+}
+
 while [ $# -gt 0 ]; do
   case "$1" in
-    --vmid) VMID="$2"; shift 2;;
-    --name) NAME="$2"; shift 2;;
-    --cores) CORES="$2"; shift 2;;
-    --memory|--ram) RAM="$2"; shift 2;;
-    --disk) DISK="$2"; shift 2;;
-    --storage) STORAGE="$2"; shift 2;;
-    --bridge) BRIDGE="$2"; shift 2;;
-    --nic) NIC="$2"; shift 2;;
-    --variant) VARIANT="$2"; shift 2;;
-    --bios) BIOS="$2"; shift 2;;
-    --boot-disk) BOOT_DISK="$2"; shift 2;;
-    --image-url) IMAGE_URL="$2"; shift 2;;
-    --cpu) CPU_TYPE="$2"; shift 2;;
-    --vga) VGA="$2"; shift 2;;
+    --vmid) need_value "$1" "$#"; VMID="$2"; shift 2;;
+    --name) need_value "$1" "$#"; NAME="$2"; shift 2;;
+    --cores) need_value "$1" "$#"; CORES="$2"; shift 2;;
+    --memory|--ram) need_value "$1" "$#"; RAM="$2"; shift 2;;
+    --disk) need_value "$1" "$#"; DISK="$2"; shift 2;;
+    --storage) need_value "$1" "$#"; STORAGE="$2"; shift 2;;
+    --bridge) need_value "$1" "$#"; BRIDGE="$2"; shift 2;;
+    --nic) need_value "$1" "$#"; NIC="$2"; shift 2;;
+    --variant) need_value "$1" "$#"; VARIANT="$2"; shift 2;;
+    --bios) need_value "$1" "$#"; BIOS="$2"; shift 2;;
+    --boot-disk) need_value "$1" "$#"; BOOT_DISK="$2"; shift 2;;
+    --image-url) need_value "$1" "$#"; IMAGE_URL="$2"; shift 2;;
+    --cpu) need_value "$1" "$#"; CPU_TYPE="$2"; shift 2;;
+    --vga) need_value "$1" "$#"; VGA="$2"; shift 2;;
     --grub-tweak) GRUB_TWEAK="1"; shift;;
     --no-grub-tweak) GRUB_TWEAK="0"; shift;;
     --serial-console) SERIAL_CONSOLE="1"; shift;;
@@ -150,58 +182,88 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+if [ "${FIX:-0}" = "1" ] && [ "${DOCTOR:-0}" != "1" ]; then
+  echo "[XX] --fix wirkt nur zusammen mit --doctor (siehe --help)." >&2
+  exit 2
+fi
+
 if [ "${DEBUG:-0}" = "1" ]; then set -x; fi
 
 [ "$(id -u)" = "0" ] || { echo "[XX] Bitte als root auf dem Proxmox-Host ausführen." >&2; exit 1; }
 command -v qm >/dev/null || { echo "[XX] 'qm' nicht gefunden – kein Proxmox-Host?" >&2; exit 1; }
 command -v pvesh >/dev/null || { echo "[XX] 'pvesh' nicht gefunden – kein Proxmox-Host?" >&2; exit 1; }
 command -v pvesm >/dev/null || { echo "[XX] 'pvesm' nicht gefunden." >&2; exit 1; }
-command -v curl >/dev/null || command -v wget >/dev/null || { echo "[XX] curl oder wget erforderlich." >&2; exit 1; }
-command -v xz >/dev/null || { echo "[XX] 'xz' erforderlich (apt install xz-utils)." >&2; exit 1; }
+command -v curl >/dev/null || command -v wget >/dev/null || {
+  ensure_pkg curl curl || { echo "[XX] Weder curl noch wget vorhanden und curl ließ sich nicht installieren (apt install curl)." >&2; exit 1; }
+}
+command -v xz >/dev/null || {
+  ensure_pkg xz xz-utils || { echo "[XX] 'xz' fehlt und ließ sich nicht installieren (apt install xz-utils)." >&2; exit 1; }
+}
 # GRUB-/Serial-Tweak brauchen kpartx (multipath-tools) – früh sicherstellen, damit nicht
 # erst nach dem Disk-Import der Tweak übersprungen wird und die VM im Grafik-Hänger landet.
 if [ "${GRUB_TWEAK:-1}" = "1" ] || [ "${SERIAL_CONSOLE:-0}" = "1" ]; then
-  if ! command -v kpartx >/dev/null; then
+  if ! ensure_pkg kpartx multipath-tools; then
     if [ "$DRY_RUN" = "1" ]; then
-      warn "Dry-Run: kpartx fehlt – ESP-Tweaks würden übersprungen (apt install multipath-tools)."
-    elif command -v apt-get >/dev/null && apt-get update -qq >>"$LOG" 2>&1 && apt-get install -y multipath-tools >>"$LOG" 2>&1; then
-      ok "kpartx (multipath-tools) fehlte und wurde nachinstalliert."
+      : # ensure_pkg hat oben bereits gewarnt – Dry-Run läuft ohne Installation weiter
+    elif [ "${DOCTOR:-0}" = "1" ]; then
+      warn "kpartx fehlt (Installation fehlgeschlagen) – Doctor prüft nur die Config-Teile."
     else
-      if [ "${DOCTOR:-0}" = "1" ]; then
-        warn "kpartx fehlt (Installation fehlgeschlagen) – Doctor prüft nur die Config-Teile."
-      else
-        echo "[XX] 'kpartx' fehlt und konnte nicht automatisch installiert werden (apt install multipath-tools)." >&2
-        echo "[XX] Ohne kpartx können ESP/grub.cfg und syslinux nicht gepatcht werden – Abbruch vor der VM-Erstellung." >&2
-        exit 1
-      fi
+      echo "[XX] 'kpartx' fehlt und konnte nicht automatisch installiert werden (apt install multipath-tools)." >&2
+      echo "[XX] Ohne kpartx können ESP/grub.cfg und syslinux nicht gepatcht werden – Abbruch vor der VM-Erstellung." >&2
+      exit 1
     fi
   fi
 fi
 
 # ---------- Diagnose: Kernel-Log seriell auswerten (Doctor + Boot-Watch) ----------
+find_esp_map() { # find_esp_map <disk-device> – ESP gerätespezifisch über kpartx finden
+  # NICHT global per blkid greppen: Host-ESP oder fremde VM-Partitionen würden sonst fälschlich getroffen.
+  local disk="$1" map dev label maps
+  maps="$(kpartx -l "$disk" 2>/dev/null | awk '{print $1}' || true)"
+  while IFS= read -r map; do
+    [ -n "$map" ] || continue
+    dev="/dev/mapper/$map"
+    [ -e "$dev" ] || continue
+    label="$(blkid -p -o value -s PARTLABEL "$dev" 2>/dev/null || true)"
+    case "${label,,}" in
+      efi-system|'efi system') printf '%s\n' "$dev"; return 0 ;;
+    esac
+  done <<< "$maps"
+  return 1
+}
+
+capture_serial() { # capture_serial <VMID> <sekunden> – Kernel-Log in $BOOT_LOG + ins Logfile
+  local _vmid="$1" _secs="${2:-45}"
+  BOOT_LOG="$(timeout "$_secs" socat - "UNIX-CONNECT:/var/run/qemu-server/${_vmid}.serial" 2>/dev/null || true)"
+  printf '%s\n' "${BOOT_LOG:-}" >>"$LOG" 2>/dev/null || true
+}
+
 serial_verdict() { # $1=VMID  $2=Volid der Bootdisk  $3=Boot-Device (sata0|virtio0|scsi0)
-  local vmid="$1" volid="${2:-<volid>}" bootdev="${3:-sata0}"
+  local vmid="$1" volid="${2:-<volid>}" bootdev="${3:-sata0}" alt_dev="virtio0"
+  [ "$bootdev" = "virtio0" ] && alt_dev="scsi0"
+  [ "$bootdev" = "scsi0" ] && alt_dev="virtio0"
   echo ""
   echo "  ── Kernel-Log-Analyse (seriell) ──"
   if [ -z "${BOOT_LOG:-}" ]; then
     warn "Keine serielle Ausgabe im Zeitfenster – Kernel erreicht die Konsole nicht (früher Boot-Hänger)"
     echo "     oder console=ttyS0 fehlt in grub.cfg (--doctor prüft das)."
-    echo "     Nächster Versuch – Bootdisk auf anderen Controller legen:"
+    echo "     Hinweis: Läuft die VM schon länger, kann seriell still sein (Kernel meldet nur beim Boot)."
+    echo "     Dann VM neu starten und Capture wiederholen, bevor Schlüsse gezogen werden."
+    echo "     Nächster Versuch – Bootdisk auf anderen Controller legen (aktuell: $bootdev):"
     echo "       qm shutdown $vmid && qm wait $vmid --timeout 30"
     echo "       qm set $vmid --delete $bootdev"
-    echo "       qm set $vmid --virtio0 $volid && qm set $vmid --boot order=virtio0 && qm start $vmid"
-    echo "     (statt virtio0 alternativ scsi0 testen)"
+    echo "       qm set $vmid --${alt_dev} $volid && qm set $vmid --boot order=${alt_dev} && qm start $vmid"
   elif printf '%s' "$BOOT_LOG" | grep -q 'Waiting for root device'; then
     warn "Kernel hängt: 'Waiting for root device'."
-    if printf '%s' "$BOOT_LOG" | grep -qE '\[sd[a-z]\]'; then
-      echo "     Platte wurde als [sdX] erkannt, aber root=PARTUUID passt nicht -> Image/Partition verdächtig."
+    if printf '%s' "$BOOT_LOG" | grep -qE '\[(sd|vd|nvme)[a-z0-9]+\]'; then
+      echo "     Platte wurde als Block-Device erkannt, aber root=PARTUUID passt nicht -> Image/Partition verdächtig."
       echo "     Forum-bewährter Ausweg: v18-.img.xz von https://fydeos.io/download/ laden, nach /var/tmp kopieren,"
       echo "     neu installieren mit IMAGE_URL=file:///var/tmp/<datei>.img.xz VARIANT=iris"
     else
-      echo "     KEINE [sdX]-Zeile im Log: der Kernel sieht die Platte nicht -> Controller wechseln:"
+      echo "     KEINE Block-Device-Zeile ([sdX]/[vdX]/[nvme…]) im Log: der Kernel sieht die Platte nicht -> Controller wechseln:"
       echo "       qm shutdown $vmid && qm wait $vmid --timeout 30"
       echo "       qm set $vmid --delete $bootdev"
-      echo "       qm set $vmid --scsi0 $volid && qm set $vmid --boot order=scsi0 && qm start $vmid"
+      echo "       qm set $vmid --${alt_dev} $volid && qm set $vmid --boot order=${alt_dev} && qm start $vmid"
     fi
   elif printf '%s' "$BOOT_LOG" | grep -qiE 'Kernel panic|not syncing'; then
     warn "Kernel panic – die letzten Zeilen nennen die Ursache:"
@@ -222,6 +284,12 @@ doctor() {
   fi
   [ -n "$vmid" ] || { echo "[XX] --doctor: bitte --vmid <ID> angeben (oder per --name <name> suchen lassen)." >&2; exit 1; }
   qm status "$vmid" >/dev/null 2>&1 || { echo "[XX] VM $vmid existiert nicht (qm list)." >&2; exit 1; }
+  # --fix repariert ESP/Config: niemals auf einer laufenden VM mounten/patchen (Korruptionsgefahr)
+  if [ "$FIX" = "1" ] && [ "$(qm status "$vmid" 2>/dev/null | awk '/status:/ {print $2}')" = "running" ]; then
+    log "Doctor --fix: stoppe VM $vmid für sichere Reparatur (wird am Ende neu gestartet) ..."
+    qm stop "$vmid" >/dev/null 2>&1 || warn "qm stop meldete einen Fehler – ESP-Reparatur trotzdem nur auf gestoppter VM fortsetzen, falls nötig."
+    qm wait "$vmid" --timeout 30 >/dev/null 2>&1 || true
+  fi
   conf="$(qm config "$vmid")"
   echo ""
   echo "════════════ FygoOS Doctor – VM $vmid ════════════"
@@ -239,9 +307,12 @@ doctor() {
       ok "efidisk0 ohne Secure-Boot-Keys (pre-enrolled-keys=0)."
     else
       warn "efidisk0 MIT Secure-Boot-Keys – OVMF kann den unsignierten FydeOS-GRUB ablehnen ('No bootable device')."
-      echo "     Fix (Storage aus der efidisk0-Zeile übernehmen):"
+      local _efi_storage
+      _efi_storage="$(printf '%s\n' "$conf" | sed -n 's/^efidisk0: *\([^:]*\).*/\1/p' | head -n1)"
+      [ -n "${_efi_storage:-}" ] || _efi_storage="<storage>"
+      echo "     Fix (Boot-Einträge im NVRAM gehen verloren, Platte bleibt):"
       echo "       qm stop $vmid && qm set $vmid --delete efidisk0"
-      echo "       qm set $vmid --efidisk0 <storage>:1,pre-enrolled-keys=0 && qm start $vmid"
+      echo "       qm set $vmid --efidisk0 ${_efi_storage}:1,pre-enrolled-keys=0 && qm start $vmid"
     fi
   else
     warn "kein efidisk0 (BIOS=seabios?) – OVMF-Pfad nicht aktiv."
@@ -254,17 +325,30 @@ doctor() {
       if qm set "$vmid" --serial0 socket >/dev/null 2>&1; then ok "FIX: serial0=socket gesetzt."; fixes=$((fixes+1)); else warn "FIX serial0 fehlgeschlagen."; fi
     fi
   fi
-  bootdev="$(printf '%s\n' "$conf" | awk -F: '/^(sata0|virtio0|scsi0):/ {print $1; exit}')"
-  volid="$(printf '%s\n' "$conf" | sed -n 's/^\(sata0\|virtio0\|scsi0\): *//p' | head -n1 | cut -d, -f1)"
+  # Bootdisk bevorzugt aus der Boot-Order bestimmen (nicht die erstbeste Disk-Zeile)
+  bootdev=""
+  local _boot_cand
+  _boot_cand="$(printf '%s\n' "$conf" | sed -n 's/^boot: *order=\([^, ]*\).*/\1/p' | head -n1)"
+  if [ -n "${_boot_cand:-}" ] && printf '%s\n' "$conf" | grep -q "^${_boot_cand}:"; then
+    bootdev="$_boot_cand"
+  else
+    bootdev="$(printf '%s\n' "$conf" | awk -F: '/^(sata0|virtio0|scsi0):/ {print $1; exit}')"
+  fi
+  volid=""
+  [ -n "$bootdev" ] && volid="$(printf '%s\n' "$conf" | sed -n "s/^${bootdev}: *//p" | head -n1 | cut -d, -f1)"
   if [ -n "$volid" ]; then
     path="$(pvesm path "$volid" 2>/dev/null || true)"
     if [ -n "$path" ] && [ -e "$path" ] && command -v kpartx >/dev/null; then
       if kpartx -av "$path" >>"$LOG" 2>&1; then
         sleep 1
-        esp_map="$(blkid 2>/dev/null | grep -i 'PARTLABEL="EFI-SYSTEM"' | cut -d: -f1 | head -n1 || true)"
+        esp_map="$(find_esp_map "$path" || true)"
         if [ -n "$esp_map" ]; then
           mnt="$TMPDIR_WORK/doctor-esp"; mkdir -p "$mnt"
-          if mount -o rw "$esp_map" "$mnt" 2>>"$LOG"; then
+          umount "$mnt" >/dev/null 2>&1 || true
+          local _mnt_opts="rw"
+          # Laufende VM nur lesend einhängen (Diagnose ohne --fix darf die Live-Platte nicht anfassen)
+          [ "$(qm status "$vmid" 2>/dev/null | awk '/status:/ {print $2}')" = "running" ] && _mnt_opts="ro"
+          if mount -o "$_mnt_opts" "$esp_map" "$mnt" 2>>"$LOG"; then
             grubcfg="$(find "$mnt" -ipath '*efi/boot/grub.cfg' 2>/dev/null | head -n1 || true)"
             if [ -n "$grubcfg" ] && [ -f "$grubcfg" ]; then
               if grep -q nomodeset "$grubcfg" 2>/dev/null; then
@@ -272,7 +356,7 @@ doctor() {
               else
                 warn "grub.cfg: nomodeset FEHLT – das ist der bekannte Grafik-Init-Hänger unter QEMU!"
                 if [ "$FIX" = "1" ]; then
-                  cp "$grubcfg" "$grubcfg.orig" 2>>"$LOG" || true
+                  cp -n "$grubcfg" "$grubcfg.orig" 2>>"$LOG" || true
                   if sed -i 's/i915\.modeset=1/i915.modeset=0 nomodeset/' "$grubcfg" 2>>"$LOG"; then
                     ok "FIX: nomodeset nachgetragen (Backup grub.cfg.orig)."; fixes=$((fixes+1))
                   else
@@ -312,7 +396,7 @@ doctor() {
             warn "ESP-Mount fehlgeschlagen ($esp_map)."
           fi
         else
-          warn "EFI-SYSTEM-Partition nicht gefunden (blkid) – Image-Layout ungewöhnlich."
+          warn "EFI-SYSTEM-Partition auf dieser Platte nicht gefunden (kpartx -l geprüft) – Image-Layout ungewöhnlich."
         fi
         kpartx -d "$path" >>"$LOG" 2>&1 || true
       else
@@ -336,9 +420,8 @@ doctor() {
   running="$(qm status "$vmid" 2>/dev/null | awk '/status:/ {print $2}')"
   if [ "$running" = "running" ]; then
     if command -v socat >/dev/null; then
-      log "VM läuft – capture 45s Kernel-Log von der seriellen Konsole ..."
-      BOOT_LOG="$(timeout 45 socat - UNIX-CONNECT:/var/run/qemu-server/${vmid}.serial 2>/dev/null || true)"
-      printf '%s\n' "${BOOT_LOG:-}" >>"$LOG" 2>/dev/null || true
+      log "VM läuft – Capture 45s Kernel-Log von der seriellen Konsole ..."
+      capture_serial "$vmid" 45
       serial_verdict "$vmid" "$volid" "${bootdev:-sata0}"
     else
       warn "socat fehlt (apt install socat) – Kernel-Log manuell: qm terminal $vmid"
@@ -351,8 +434,7 @@ doctor() {
         sleep 8
         if command -v socat >/dev/null; then
           log "Capture 45s Kernel-Log nach Start ..."
-          BOOT_LOG="$(timeout 45 socat - UNIX-CONNECT:/var/run/qemu-server/${vmid}.serial 2>/dev/null || true)"
-          printf '%s\n' "${BOOT_LOG:-}" >>"$LOG" 2>/dev/null || true
+          capture_serial "$vmid" 45
           serial_verdict "$vmid" "$volid" "${bootdev:-sata0}"
         fi
       else
@@ -364,18 +446,14 @@ doctor() {
 }
 
 if [ "${DOCTOR:-0}" = "1" ]; then
-  command -v kpartx >/dev/null 2>&1 || apt-get install -y multipath-tools >>"$LOG" 2>&1 || true
-  command -v socat >/dev/null 2>&1 || apt-get install -y socat >>"$LOG" 2>&1 || true
+  ensure_pkg kpartx multipath-tools || true
+  ensure_pkg socat socat || true
   doctor
   exit 0
 fi
 # socat für Boot-Watch (nur Annehmlichkeit, kein Pflicht-Dependency)
-if [ "${SERIAL_CONSOLE:-0}" = "1" ] && [ "$DRY_RUN" != "1" ] && ! command -v socat >/dev/null; then
-  if command -v apt-get >/dev/null && apt-get install -y socat >>"$LOG" 2>&1; then
-    ok "socat nachinstalliert (für den Boot-Watch nach dem Start)."
-  else
-    warn "socat fehlt – Boot-Watch wird übersprungen (apt install socat)."
-  fi
+if [ "${SERIAL_CONSOLE:-0}" = "1" ] && [ "$DRY_RUN" != "1" ]; then
+  ensure_pkg socat socat || warn "socat fehlt – Boot-Watch wird übersprungen (apt install socat)."
 fi
 
 # ---------- nächste freie VMID (Default; Kollision wird nach den Prompts geprüft) ----------
@@ -479,18 +557,22 @@ if [ "${YES:-0}" != "1" ] && [ -t 0 ]; then
   is_num "$DISK" || { warn "Keine Zahl – nehme $_d."; DISK="$_d"; }
   ask STORAGE "Storage" "$STORAGE"
   ask BRIDGE "Bridge" "$BRIDGE"
-  ask VARIANT "Variante (auto|apu|iris|slim|legacy)" "$VARIANT"
-  ask NIC "NIC (virtio|e1000)" "$NIC"
+  _d="$VARIANT"; ask VARIANT "Variante (auto|apu|iris|slim|legacy)" "$VARIANT"
+  case "$VARIANT" in auto|apu|iris|slim|legacy) ;; *) warn "Unbekannt – nehme $_d."; VARIANT="$_d";; esac
+  _d="$NIC"; ask NIC "NIC (virtio|e1000)" "$NIC"
+  case "$NIC" in virtio|e1000) ;; *) warn "Unbekannt – nehme $_d."; NIC="$_d";; esac
   _d="$BOOT_DISK"; ask BOOT_DISK "Boot-Disk (sata|virtio|scsi)" "$BOOT_DISK"
   case "$BOOT_DISK" in sata|virtio|scsi) ;; *) warn "Unbekannt – nehme $_d."; BOOT_DISK="$_d";; esac
   _d="$BIOS"; ask BIOS "Firmware (ovmf|seabios)" "$BIOS"
   case "$BIOS" in ovmf|seabios) ;; *) warn "Unbekannt – nehme $_d."; BIOS="$_d";; esac
+  _d="$VGA"; ask VGA "Grafik (std|virtio|none|qxl|vmware|cirrus)" "$VGA"
+  case "$VGA" in std|virtio|none|qxl|vmware|cirrus) ;; *) warn "Unbekannt – nehme $_d."; VGA="$_d";; esac
   _d="$SERIAL_CONSOLE"; ask SERIAL_CONSOLE "Serielle Kernel-Konsole für Debug (0|1, lesen per: qm terminal VMID)" "$SERIAL_CONSOLE"
   case "$SERIAL_CONSOLE" in 0|1) ;; *) warn "Unbekannt – nehme $_d."; SERIAL_CONSOLE="$_d";; esac
   _d="$HEADLESS"; ask HEADLESS "Headless Server-Modus ohne Desktop (0|1: VGA=none + serielle Konsole, Zugriff per qm terminal/SSH)" "$HEADLESS"
   case "$HEADLESS" in 0|1) ;; *) warn "Unbekannt – nehme $_d."; HEADLESS="$_d";; esac
   echo ""
-  echo "  VM $VMID ($NAME): $CORES vCPU ($CPU_TYPE) / $RAM MB / ${DISK}G auf $STORAGE, Bridge $BRIDGE, Variante $VARIANT, NIC $NIC, Boot $BOOT_DISK, FW $BIOS, Headless $HEADLESS"
+  echo "  VM $VMID ($NAME): $CORES vCPU ($CPU_TYPE) / $RAM MB / ${DISK}G auf $STORAGE, Bridge $BRIDGE, Variante $VARIANT, NIC $NIC, Boot $BOOT_DISK, FW $BIOS, VGA $VGA, Headless $HEADLESS"
   printf 'Installieren? [J/n]: '
   read -r _go || _go=""
   case "$_go" in n|N|nein|NEIN|no|NO) echo "Abgebrochen – nichts geändert."; exit 0;; esac
@@ -505,6 +587,17 @@ if [ "${HEADLESS:-0}" = "1" ]; then
   log "Headless-Modus: VGA=none, SERIAL_CONSOLE=1 (Zugriff per 'qm terminal $VMID' bzw. SSH – noVNC bleibt schwarz)."
 fi
 
+# Harte Eingabeprüfung (auch nicht-interaktiv) – sonst knallt qm create mit kryptischem Fehler
+is_num "$CORES" || { echo "[XX] CORES muss eine Zahl sein ('$CORES')." >&2; exit 1; }
+is_num "$RAM" || { echo "[XX] RAM muss eine Zahl in MB sein ('$RAM')." >&2; exit 1; }
+is_num "$DISK" || { echo "[XX] DISK muss eine Zahl in GB sein ('$DISK')." >&2; exit 1; }
+is_num "$VMID" || { echo "[XX] VMID muss eine Zahl sein ('$VMID') – oder leer für die nächste freie." >&2; exit 1; }
+[ -n "${NAME//[[:space:]]/}" ] || { echo "[XX] VM-Name darf nicht leer sein." >&2; exit 1; }
+[ -n "$CPU_TYPE" ] || { echo "[XX] CPU_TYPE darf nicht leer sein (Default: host)." >&2; exit 1; }
+case "$VGA" in
+  std|virtio|none|qxl|vmware|cirrus) ;;
+  *) echo "[XX] VGA muss eines von std|virtio|none|qxl|vmware|cirrus sein (gewählt: $VGA)." >&2; exit 1;;
+esac
 [ "$RAM" -ge 8192 ] 2>/dev/null || warn "RAM=$RAM MB – Forum: 2 GB = Reboot-Loop, 4096 teils Hänger, nimm >= 8192 (Default)."
 [ "$NIC" = "virtio" ] || [ "$NIC" = "e1000" ] || { echo "[XX] NIC muss 'virtio' oder 'e1000' sein (gewählt: $NIC)." >&2; exit 1; }
 [ "$NIC" = "virtio" ] || warn "NIC=$NIC – e1000 nur als Fallback falls virtio kein Netz bekommt (langsamer)."
@@ -556,23 +649,44 @@ else
   log "IMAGE_URL manuell gesetzt (schlägt Variante $VARIANT): $IMAGE_URL"
 fi
 case "$IMAGE_URL" in
-  *.zip) command -v unzip >/dev/null || { echo "[XX] 'unzip' erforderlich für .bin.zip-Images (apt install unzip)." >&2; exit 1; };;
+  *.zip)
+    if ! ensure_pkg unzip unzip; then
+      [ "$DRY_RUN" = "1" ] || { echo "[XX] 'unzip' fehlt und ließ sich nicht installieren (apt install unzip)." >&2; exit 1; }
+    fi
+    ;;
+  *.img.xz)
+    command -v xz >/dev/null || ensure_pkg xz xz-utils || true
+    ;;
 esac
 # Preflight: URL erreichbar? (Range-Request, lädt nur 1 KB – fängt 404/typo bevor eine VM angelegt wird)
 log "Prüfe Image-URL (Preflight) ..."
-if [ "$DRY_RUN" = "1" ]; then
-  echo "[DRY] curl -fsSL --max-time 30 -r 0-1023 -o /dev/null $IMAGE_URL"
-else
-  if command -v curl >/dev/null && curl -fsSL --max-time 30 -r 0-1023 -o /dev/null "$IMAGE_URL" 2>>"$LOG"; then
-    ok "Image-URL erreichbar (Range-Request ok)."
-  elif command -v curl >/dev/null && curl -fsSI --max-time 30 -o /dev/null "$IMAGE_URL" 2>>"$LOG"; then
-    ok "Image-URL erreichbar (Server ignoriert Range-Requests – der Download entscheidet)."
-  else
-    echo "[XX] Image-URL nicht ladbar: $IMAGE_URL" | tee -a "$LOG" >&2
-    echo "[XX] Falsche Variante? Aktuell: $VARIANT. Versuche VARIANT=apu|iris|slim oder eine eigene URL von https://fydeos.io/download/ per --image-url." | tee -a "$LOG" >&2
-    exit 1
-  fi
-fi
+case "$IMAGE_URL" in
+  file://*)
+    _local_img="${IMAGE_URL#file://}"
+    if [ "$DRY_RUN" = "1" ]; then
+      echo "[DRY] test -f $_local_img"
+    elif [ -f "$_local_img" ]; then
+      ok "Lokale Image-Datei vorhanden: $_local_img"
+    else
+      echo "[XX] Lokale Image-Datei nicht gefunden: $_local_img" | tee -a "$LOG" >&2
+      echo "[XX] Pfad prüfen (Datei per scp nach /var/tmp kopieren?) oder --image-url korrigieren." | tee -a "$LOG" >&2
+      exit 1
+    fi
+    ;;
+  *)
+    if [ "$DRY_RUN" = "1" ]; then
+      echo "[DRY] curl -fsSL --max-time 30 -r 0-1023 -o /dev/null $IMAGE_URL"
+    elif command -v curl >/dev/null && curl -fsSL --max-time 30 -r 0-1023 -o /dev/null "$IMAGE_URL" 2>>"$LOG"; then
+      ok "Image-URL erreichbar (Range-Request ok)."
+    elif command -v curl >/dev/null && curl -fsSI --max-time 30 -o /dev/null "$IMAGE_URL" 2>>"$LOG"; then
+      ok "Image-URL erreichbar (Server ignoriert Range-Requests – der Download entscheidet)."
+    else
+      echo "[XX] Image-URL nicht ladbar: $IMAGE_URL" | tee -a "$LOG" >&2
+      echo "[XX] Falsche Variante? Aktuell: $VARIANT. Versuche VARIANT=apu|iris|slim oder eine eigene URL von https://fydeos.io/download/ per --image-url." | tee -a "$LOG" >&2
+      exit 1
+    fi
+    ;;
+esac
 
 run() {
   if [ "$DRY_RUN" = "1" ]; then echo "[DRY] $*"; else echo "[+] $*" >>"$LOG"; "$@"; fi
@@ -581,32 +695,6 @@ run() {
 log "Lege VM $VMID an ($NAME): $CORES vCPU ($CPU_TYPE) / $RAM MB / ${DISK}G, BIOS=$BIOS, VGA=$VGA, Storage=$STORAGE, Bridge=$BRIDGE"
 log "Image: $IMAGE_URL"
 log "Log: $LOG"
-
-# ---------- VM anlegen ----------
-run qm create "$VMID" --name "$NAME" --ostype l26 \
-  --cores "$CORES" --cpu "$CPU_TYPE" --memory "$RAM" --balloon 0 \
-  --bios "$BIOS" --machine q35 \
-  --scsihw virtio-scsi-pci \
-  --net0 "$NIC,bridge=$BRIDGE" \
-  --vga "$VGA" \
-  --onboot 1 --agent enabled=0
-
-# EFI-Disk für OVMF (nötig zum Booten). pre-enrolled-keys=0 ist Pflicht:
-# FydeOS-GRUB ist nicht Microsoft-signiert – ohne das Flag enrollt Proxmox die
-# MS-Keys (Default pre-enrolled-keys=1) und Secure Boot lehnt den Loader ab.
-if [ "$BIOS" = "ovmf" ]; then
-  run qm set "$VMID" --efidisk0 "${STORAGE}:1,pre-enrolled-keys=0" 2>&1 | tee -a "$LOG" || die "efidisk anlegen fehlgeschlagen."
-  ok "efidisk0 ohne Secure-Boot-Keys (pre-enrolled-keys=0, FydeOS-GRUB ist unsigniert)."
-fi
-
-# Serielle Konsole für Kernel-Log (nur mit --serial-console / SERIAL_CONSOLE=1)
-if [ "${SERIAL_CONSOLE:-0}" = "1" ]; then
-  if [ "$DRY_RUN" = "1" ]; then
-    echo "[DRY] qm set $VMID --serial0 socket  (Kernel-Log lesen: qm terminal $VMID)"
-  else
-    run qm set "$VMID" --serial0 socket 2>&1 | tee -a "$LOG" || warn "serial0 setzen fehlgeschlagen – Kernel-Log nur per noVNC lesbar."
-  fi
-fi
 
 # ---------- Image laden + entpacken ----------
 mkdir -p "$TMPDIR_WORK"
@@ -655,7 +743,12 @@ if [ -n "${ZIP_FILE:-}" ]; then
         if [ "${GOT_SHA:-}" = "$EXPECT_SHA" ]; then
           ok "SHA-256 stimmt: $GOT_SHA"
         else
-          warn "SHA-256 weicht ab (erwartet $EXPECT_SHA, ist ${GOT_SHA:-?}) – weiter auf eigenes Risiko (unzip prüft die Struktur beim Entpacken)."
+          # Hart abbrechen: ein korruptes Image bootet nie (stundenlange Fehlersuche) – lieber laut scheitern.
+          echo "[XX] SHA-256 weicht ab (Zip defekt/abgebrochen oder Image wurde neu veröffentlicht)." | tee -a "$LOG" >&2
+          echo "[XX] erwartet: $EXPECT_SHA" | tee -a "$LOG" >&2
+          echo "[XX] erhalten: ${GOT_SHA:-?} – lösche $ZIP_FILE und breche ab. Erneut starten lädt frisch." | tee -a "$LOG" >&2
+          rm -f "$ZIP_FILE"
+          exit 1
         fi
       fi
     fi
@@ -666,8 +759,8 @@ if [ -n "${ZIP_FILE:-}" ]; then
     if [ ! -s "$RAW_FILE" ]; then
       log "Entpacke ZIP ($ZIP_FILE, dauert) ..."
       unzip -o "$ZIP_FILE" -d "$TMPDIR_WORK" 2>&1 | tee -a "$LOG"
-      FOUND_BIN="$(find "$TMPDIR_WORK" -maxdepth 1 -name '*.bin' -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -n1 | cut -d' ' -f2- || true)"
-      [ -n "${FOUND_BIN:-}" ] || { echo "[XX] Kein .bin im ZIP gefunden (unzip -l $ZIP_FILE prüfen)." >&2; exit 1; }
+      FOUND_BIN="$(find "$TMPDIR_WORK" -maxdepth 1 \( -name '*.bin' -o -name '*.img' -o -name '*.raw' \) -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -n1 | cut -d' ' -f2- || true)"
+      [ -n "${FOUND_BIN:-}" ] || { echo "[XX] Kein .bin/.img/.raw im ZIP gefunden (unzip -l $ZIP_FILE prüfen)." >&2; exit 1; }
       [ "$FOUND_BIN" = "$RAW_FILE" ] || mv "$FOUND_BIN" "$RAW_FILE"
     else
       ok "Entpacktes Image vorhanden: $RAW_FILE"
@@ -710,7 +803,47 @@ elif [ -n "${XZ_FILE:-}" ]; then
     sha256sum "$RAW_FILE" 2>/dev/null | tee -a "$LOG" || true
   fi
 else
-  RAW_FILE="$XZ_FILE"
+  # Direktes .img/.raw/.bin ohne Archiv: RAW_FILE zeigt bereits auf TMPDIR_WORK/<name> –
+  # falls die Datei noch fehlt, laden (z. B. eigene --image-url auf ein unkomprimiertes Image).
+  if [ "$DRY_RUN" = "1" ]; then
+    echo "[DRY] curl -fSL --retry 3 -o $RAW_FILE $IMAGE_URL"
+  elif [ ! -s "$RAW_FILE" ]; then
+    log "Lade unkomprimiertes Image ($IMAGE_URL, dauert) ..."
+    if command -v curl >/dev/null; then
+      curl -fSL --retry 3 --retry-delay 5 -o "$RAW_FILE" "$IMAGE_URL" 2>&1 | tee -a "$LOG"
+    else
+      wget -O "$RAW_FILE" "$IMAGE_URL" 2>&1 | tee -a "$LOG"
+    fi
+  else
+    ok "Image bereits vorhanden: $RAW_FILE"
+  fi
+fi
+
+# ---------- VM anlegen ----------
+run qm create "$VMID" --name "$NAME" --ostype l26 \
+  --cores "$CORES" --cpu "$CPU_TYPE" --memory "$RAM" --balloon 0 \
+  --bios "$BIOS" --machine q35 \
+  --scsihw virtio-scsi-pci \
+  --net0 "$NIC,bridge=$BRIDGE" \
+  --vga "$VGA" \
+  --onboot 1 --agent enabled=0
+VM_CREATED=1
+
+# EFI-Disk für OVMF (nötig zum Booten). pre-enrolled-keys=0 ist Pflicht:
+# FydeOS-GRUB ist nicht Microsoft-signiert – ohne das Flag enrollt Proxmox die
+# MS-Keys (Default pre-enrolled-keys=1) und Secure Boot lehnt den Loader ab.
+if [ "$BIOS" = "ovmf" ]; then
+  run qm set "$VMID" --efidisk0 "${STORAGE}:1,pre-enrolled-keys=0" 2>&1 | tee -a "$LOG" || die "efidisk anlegen fehlgeschlagen."
+  [ "$DRY_RUN" = "1" ] || ok "efidisk0 ohne Secure-Boot-Keys (pre-enrolled-keys=0, FydeOS-GRUB ist unsigniert)."
+fi
+
+# Serielle Konsole für Kernel-Log (nur mit --serial-console / SERIAL_CONSOLE=1)
+if [ "${SERIAL_CONSOLE:-0}" = "1" ]; then
+  if [ "$DRY_RUN" = "1" ]; then
+    echo "[DRY] qm set $VMID --serial0 socket  (Kernel-Log lesen: qm terminal $VMID)"
+  else
+    run qm set "$VMID" --serial0 socket 2>&1 | tee -a "$LOG" || warn "serial0 setzen fehlgeschlagen – Kernel-Log nur per noVNC lesbar."
+  fi
 fi
 
 # ---------- Disk importieren + als Bootdisk einhängen ----------
@@ -725,7 +858,7 @@ else
   UNUSED="$(qm config "$VMID" | grep -oP '^unused0: \K[^,]+' | head -n1 || true)"
   [ -n "${UNUSED:-}" ] || { echo "[XX] unused0 nach 'qm disk import' nicht gefunden (qm config $VMID prüfen)." >&2; exit 1; }
   # Forum-bewährt: als SATA einhängen (SCSI/IDE/VirtIO booten oft gar nicht)
-  run qm set "$VMID" --${BOOT_DEV} "$UNUSED" 2>&1 | tee -a "$LOG"
+  run qm set "$VMID" --"$BOOT_DEV" "$UNUSED" 2>&1 | tee -a "$LOG"
   run qm set "$VMID" --boot "order=${BOOT_DEV}" 2>&1 | tee -a "$LOG"
   # Auf Zielgröße erweitern (Image selbst ist ~7 GB, thin)
   if [ "$DISK" -gt 8 ] 2>/dev/null; then
@@ -733,10 +866,15 @@ else
   fi
   # GPT-Backup-Header ans Disk-Ende versetzen (qm resize verschiebt das Ende;
   # parted/kpartx/OVMF meckern sonst über "Alternate GPT header not at end"). Best-effort.
+  ensure_pkg sgdisk gdisk || true
   if command -v sgdisk >/dev/null; then
     DISK_DEV_FIX="$(pvesm path "$UNUSED" 2>/dev/null || true)"
     if [ -n "${DISK_DEV_FIX:-}" ] && [ -e "$DISK_DEV_FIX" ]; then
-      sgdisk -e "$DISK_DEV_FIX" >>"$LOG" 2>&1 && ok "GPT-Backup-Header ans Ende versetzt." || warn "sgdisk -e fehlgeschlagen – harmlos (primäre GPT ist intakt), weiter."
+      if sgdisk -e "$DISK_DEV_FIX" >>"$LOG" 2>&1; then
+        ok "GPT-Backup-Header ans Ende versetzt."
+      else
+        warn "sgdisk -e fehlgeschlagen – harmlos (primäre GPT ist intakt), weiter."
+      fi
     else
       warn "Backing-Device für GPT-Fix nicht auflösbar – übersprungen (harmlos)."
     fi
@@ -746,6 +884,7 @@ else
   # ---------- GRUB-Tweak auf der ESP (best-effort, bricht Install bei Fehler NICHT ab) ----------
   # Befund: FydeOS-Kernel hängt mit i915.modeset=1 (keine Intel-GPU unter QEMU).
   # Die ESP wird per kpartx gemappt, grub.cfg gesichert + gepatcht, alles wieder aufgeräumt.
+  PATCHED_N=0
   if [ "${GRUB_TWEAK:-1}" != "1" ] && [ "${SERIAL_CONSOLE:-0}" != "1" ]; then
     log "GRUB-Tweak deaktiviert und Serial-Console aus – ESP bleibt unverändert."
   elif ! command -v kpartx >/dev/null; then
@@ -755,32 +894,34 @@ else
     if [ -z "${DISK_DEV:-}" ] || [ ! -e "$DISK_DEV" ]; then
       warn "Backing-Device für $UNUSED nicht auflösbar – GRUB-Tweak übersprungen."
     elif kpartx -av "$DISK_DEV" >>"$LOG" 2>&1; then
-      ESP_MAP="$(blkid 2>/dev/null | grep -i 'PARTLABEL="EFI-SYSTEM"' | cut -d: -f1 | head -n1 || true)"
+      ESP_MAP="$(find_esp_map "$DISK_DEV" || true)"
       if [ -z "${ESP_MAP:-}" ]; then
-        warn "EFI-SYSTEM-Partition nicht gefunden – GRUB-Tweak übersprungen."
+        warn "EFI-SYSTEM-Partition auf dieser Platte nicht gefunden – GRUB-Tweak übersprungen."
       else
         MNT="$TMPDIR_WORK/esp"
         mkdir -p "$MNT"
+        umount "$MNT" >/dev/null 2>&1 || true
+        NTWEAK=0; NSYS=0; PATCHED_N=0
         if mount -o rw "$ESP_MAP" "$MNT" 2>>"$LOG"; then
           GRUBCFG="$(find "$MNT" -ipath '*efi/boot/grub.cfg' 2>/dev/null | head -n1 || true)"
           if [ "${GRUB_TWEAK:-1}" != "1" ]; then
             log "GRUB-Tweak deaktiviert (--no-grub-tweak) – nur Serial-Console-Patch auf der ESP."
           elif [ -n "${GRUBCFG:-}" ] && [ -f "$GRUBCFG" ]; then
-              cp "$GRUBCFG" "$GRUBCFG.orig"
+              cp -n "$GRUBCFG" "$GRUBCFG.orig"
               sed -i 's/i915\.modeset=1/i915.modeset=0 nomodeset/' "$GRUBCFG" || warn "sed grub.cfg fehlgeschlagen."
               NTWEAK="$(grep -c nomodeset "$GRUBCFG" || true)"
+              PATCHED_N=$((PATCHED_N + NTWEAK))
               ok "GRUB-Tweak gesetzt: ${NTWEAK}x nomodeset in $(basename "$(dirname "$GRUBCFG")")/$(basename "$GRUBCFG") (Backup: grub.cfg.orig)."
             else
               warn "efi/boot/grub.cfg nicht auf ESP – GRUB-Teil übersprungen."
             fi
             if [ "${GRUB_TWEAK:-1}" = "1" ]; then
               # SeaBIOS-Pfad bootet via MBR->syslinux (NICHT grub.cfg) -> dort ebenfalls nomodeset
-              NSYS=0
               for cfg in "$MNT"/syslinux/*.cfg "$MNT"/syslinux.cfg; do
                 [ -f "$cfg" ] || continue
                 if grep -q "i915.modeset=1" "$cfg" 2>/dev/null; then
-                  cp "$cfg" "$cfg.orig" 2>>"$LOG" || true
-                  if sed -i 's/i915\.modeset=1/i915.modeset=0 nomodeset/' "$cfg" 2>>"$LOG"; then NSYS=$((NSYS+1)); fi
+                  cp -n "$cfg" "$cfg.orig" 2>>"$LOG" || true
+                  if sed -i 's/i915\.modeset=1/i915.modeset=0 nomodeset/' "$cfg" 2>>"$LOG"; then NSYS=$((NSYS+1)); PATCHED_N=$((PATCHED_N+1)); fi
                 fi
               done
               ok "syslinux-Tweak: $NSYS cfg-Datei(en) mit nomodeset gepatcht (SeaBIOS-Boot)."
@@ -790,7 +931,7 @@ else
               for cfg in "$MNT"/syslinux/*.cfg "$MNT"/syslinux.cfg; do
                 [ -f "$cfg" ] || continue
                 if grep -qE '^[[:space:]]*append ' "$cfg" 2>/dev/null && ! grep -q "console=ttyS0" "$cfg" 2>/dev/null; then
-                  cp "$cfg" "$cfg.orig" 2>>"$LOG" || true
+                  cp -n "$cfg" "$cfg.orig" 2>>"$LOG" || true
                   if sed -i 's/^\([[:space:]]*append .*\)/\1 console=tty0 console=ttyS0,115200n8/' "$cfg" 2>>"$LOG"; then NSER=$((NSER+1)); fi
                 fi
               done
@@ -827,8 +968,18 @@ else
   qm config "$VMID" 2>&1 | tee -a "$LOG"
   qm config "$VMID" | grep -q "$BOOT_DEV:" || { echo "[XX] $BOOT_DEV fehlt in qm config $VMID." >&2; exit 1; }
   ok "Bootdisk $BOOT_DEV vorhanden."
-  qm config "$VMID" | grep -q "onboot: 1" || warn "onboot nicht gesetzt."
-  ok "onboot gesetzt (reboot-sicher)."
+  ONBOOT_STATUS="gesetzt (reboot-sicher)"
+  if ! qm config "$VMID" | grep -q "onboot: 1"; then
+    warn "onboot fehlt – versuche Nachsetzen ..."
+    if qm set "$VMID" --onboot 1 >/dev/null 2>&1 && qm config "$VMID" | grep -q "onboot: 1"; then
+      ok "onboot nachgesetzt (reboot-sicher)."
+    else
+      ONBOOT_STATUS="FEHLT – bitte setzen: qm set $VMID --onboot 1"
+      warn "onboot konnte nicht gesetzt werden ($ONBOOT_STATUS)."
+    fi
+  else
+    ok "onboot gesetzt (reboot-sicher)."
+  fi
 fi
 
 # ---------- Start ----------
@@ -851,7 +1002,9 @@ if [ "$START" = "1" ]; then
       if [ -n "${VM_MAC:-}" ]; then
         log "Warte auf DHCP-Lease (ARP-Lookup MAC $VM_MAC, max. 90s) ..."
         VM_IP=""
-        for i in $(seq 1 18); do
+        attempt=0
+        while [ "$attempt" -lt 18 ]; do
+          attempt=$((attempt+1))
           sleep 5
           VM_IP="$(ip neigh show dev "$BRIDGE" 2>/dev/null | grep -i "$VM_MAC" | awk '{print $1}' | head -n1 || true)"
           [ -n "$VM_IP" ] && break
@@ -867,11 +1020,10 @@ if [ "$START" = "1" ]; then
     else
       warn "VM läuft (noch) nicht – Ausgabe oben + Log prüfen: $LOG"
     fi
-    # Boot-Watch: Kernel-Log seriell mitlesen und automatisch auswerten
-    if [ "${SERIAL_CONSOLE:-0}" = "1" ] && command -v socat >/dev/null; then
+    # Boot-Watch: Kernel-Log seriell mitlesen und automatisch auswerten (nur wenn die VM wirklich läuft)
+    if [ "${SERIAL_CONSOLE:-0}" = "1" ] && command -v socat >/dev/null && qm status "$VMID" 2>/dev/null | grep -q "status: running"; then
       log "Boot-Watch: lese 60s Kernel-Log von der seriellen Konsole (noVNC zeigt parallel weiter) ..."
-      BOOT_LOG="$(timeout 60 socat - UNIX-CONNECT:/var/run/qemu-server/${VMID}.serial 2>/dev/null || true)"
-      printf '%s\n' "${BOOT_LOG:-}" >>"$LOG" 2>/dev/null || true
+      capture_serial "$VMID" 60
       serial_verdict "$VMID" "${UNUSED:-}" "${BOOT_DEV:-sata0}"
     fi
   fi
@@ -883,10 +1035,29 @@ if [ "$DRY_RUN" = "0" ] && [ -n "${RAW_FILE:-}" ] && [ -f "$RAW_FILE" ]; then
   rm -f "$RAW_FILE" ${XZ_FILE:+$XZ_FILE} ${ZIP_FILE:+$ZIP_FILE} 2>/dev/null || true
 fi
 
+# Echten Patch-Status aus dem Verlauf zeigen (nicht nur die Flag-Annahme)
+if [ "$DRY_RUN" = "1" ]; then
+  TWEAK_STATUS="wird im echten Lauf auf der ESP angewendet"
+  ONBOOT_STATUS="wird gesetzt (qm create --onboot 1)"
+elif [ "${GRUB_TWEAK:-1}" != "1" ]; then
+  TWEAK_STATUS="aus (--no-grub-tweak)"
+  ONBOOT_STATUS="${ONBOOT_STATUS:-gesetzt (reboot-sicher)}"
+elif [ "${PATCHED_N:-0}" -gt 0 ]; then
+  TWEAK_STATUS="nomodeset aktiv (${PATCHED_N}x gepatcht, .orig-Backup)"
+  ONBOOT_STATUS="${ONBOOT_STATUS:-gesetzt (reboot-sicher)}"
+else
+  TWEAK_STATUS="NICHT angewendet (siehe [!!] oben) – Fix: bash fygoos.sh --doctor --vmid $VMID --fix"
+  ONBOOT_STATUS="${ONBOOT_STATUS:-gesetzt (reboot-sicher)}"
+fi
+
 echo ""
-echo "════════════════ FYGOOS VM ERSTELLT ════════════════"
+if [ "$DRY_RUN" = "1" ]; then
+  echo "════════════════ FYGOOS VM – DRY-RUN (nichts geändert) ════════════════"
+else
+  echo "════════════════ FYGOOS VM ERSTELLT ════════════════"
+fi
 echo "  VM       : $VMID ($NAME) – $CORES vCPU ($CPU_TYPE) / $RAM MB / ${DISK}G"
-echo "  Storage  : $STORAGE ($BOOT_DEV, Boot order=$BOOT_DEV, BIOS=$BIOS, onboot=1)"
+echo "  Storage  : $STORAGE ($BOOT_DEV, Boot order=$BOOT_DEV, BIOS=$BIOS, onboot: $ONBOOT_STATUS)"
 echo "  IP       : ${VM_IP:-<noch keine – Konsole: Proxmox-WebUI -> VM $VMID -> noVNC>}"
 echo "  Zugriff  : KEINE Web-UI (FygoOS ist ein Desktop-OS!) – Zugriff über noVNC-Konsole"
 echo "             Proxmox-WebUI -> VM $VMID -> Konsole. Erster Boot dauert Minuten."
@@ -895,22 +1066,27 @@ echo "  Headless : VGA=none (noVNC bleibt SCHWARZ, normal!) – Zugriff per: qm 
 echo "             SSH sobald Netz + sshd oben sind: ssh <user>@<IP aus ARP-Zeile oben>"
 fi
 echo "  Starten  : qm start $VMID     Stoppen: qm stop $VMID     Konfig: qm config $VMID"
-echo "  GRUB-Tweak: $([ "${GRUB_TWEAK:-1}" = "1" ] && echo "nomodeset aktiv (ESP/grub.cfg + .orig-Backup)" || echo "aus (--no-grub-tweak)")"
+echo "  GRUB-Tweak: $TWEAK_STATUS"
 if [ "${SERIAL_CONSOLE:-0}" = "1" ]; then
 echo "  Kernel-Log: qm terminal $VMID  (oder: timeout 60 socat - UNIX-CONNECT:/var/run/qemu-server/$VMID.serial)"
 fi
 echo "  Log      : $LOG"
-echo ""
-echo "  ── WAS NUN? (erster Boot) ──"
-echo "  1) Konsole öffnen: Proxmox-WebUI -> VM $VMID -> Konsole (noVNC). Erster Boot dauert Minuten – warten."
-echo "  2) Komplett-Diagnose der fertigen VM in EINEM Befehl (prüft RAM/efidisk/serial0/ESP, liest"
-echo "     das Kernel-Log und nennt den passenden Fix, falls was hakt):"
-echo "       bash fygoos.sh --doctor --vmid $VMID --fix"
-echo "  3) Kernel-Log live: qm terminal $VMID   (beenden: Strg+O)"
-echo "  4) 'Waiting for root device' im Log? Doctor gibt den Controller-Wechsel-Befehl fertig aus."
-echo "  5) Kein Netz trotz Desktop: qm set $VMID --delete net0 && qm set $VMID --net0 e1000,bridge=$BRIDGE && qm start $VMID"
-echo "  6) Falsche Variante? VARIANT=apu|iris|slim erzwingen und neu installieren (Core 3.-5. Gen: --variant legacy)."
-echo "  7) Weiter schwarz: echte GPU per Passthrough (lspci | grep -i vga -> qm set $VMID --hostpci0 <PCI>,pcie=1)"
-echo "     + qm set $VMID --vga none (im Forum: RX550 erfolgreich)"
-echo "  Deinstall: qm stop $VMID && qm destroy $VMID --purge"
+if [ "$DRY_RUN" = "1" ]; then
+  echo ""
+  echo "  Dry-Run beendet – es wurde nichts geändert. Für den echten Lauf --dry-run weglassen."
+else
+  echo ""
+  echo "  ── WAS NUN? (erster Boot) ──"
+  echo "  1) Konsole öffnen: Proxmox-WebUI -> VM $VMID -> Konsole (noVNC). Erster Boot dauert Minuten – warten."
+  echo "  2) Komplett-Diagnose der fertigen VM in EINEM Befehl (prüft RAM/efidisk/serial0/ESP, liest"
+  echo "     das Kernel-Log und nennt den passenden Fix, falls was hakt):"
+  echo "       bash fygoos.sh --doctor --vmid $VMID --fix"
+  echo "  3) Kernel-Log live: qm terminal $VMID   (beenden: Strg+O)"
+  echo "  4) 'Waiting for root device' im Log? Doctor gibt den Controller-Wechsel-Befehl fertig aus."
+  echo "  5) Kein Netz trotz Desktop: qm set $VMID --delete net0 && qm set $VMID --net0 e1000,bridge=$BRIDGE && qm start $VMID"
+  echo "  6) Falsche Variante? VARIANT=apu|iris|slim erzwingen und neu installieren (Core 3.-5. Gen: --variant legacy)."
+  echo "  7) Weiter schwarz: echte GPU per Passthrough (lspci | grep -i vga -> qm set $VMID --hostpci0 <PCI>,pcie=1)"
+  echo "     + qm set $VMID --vga none (im Forum: RX550 erfolgreich)"
+  echo "  Deinstall: qm stop $VMID && qm destroy $VMID --purge"
+fi
 echo "═════════════════════════════════════════════════════"

@@ -1,0 +1,29 @@
+name: Shell-Script prüfen (bash -n + shellcheck)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'install/**'
+      - '.github/workflows/shellcheck.yml'
+  pull_request:
+    paths:
+      - 'install/**'
+      - '.github/workflows/shellcheck.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Syntax prüfen
+        run: bash -n install/fygoos.sh
+      - name: Shellcheck
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y shellcheck
+          shellcheck install/fygoos.sh
