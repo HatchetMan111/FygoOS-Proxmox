@@ -263,6 +263,44 @@ capture_serial() { # capture_serial <VMID> <sekunden> – Kernel-Log in $BOOT_LO
   printf '%s\n' "${BOOT_LOG:-}" >>"$LOG" 2>/dev/null || true
 }
 
+CAPTURE_PID=""
+capture_start() { # capture_start <VMID> <sekunden> – Hintergrund-Capture abNow (Socket entsteht evtl. erst beim Start)
+  # WICHTIG: vor 'qm start' aufrufen – nachträglich verbundenes socat verpasst die Boot-Zeilen (kein Puffer).
+  local _vmid="$1" _secs="${2:-60}"
+  CAPTURE_TMP="$(mktemp /tmp/fygoos-serial.XXXXXX)"
+  (
+    _end=$((SECONDS + _secs))
+    while [ "$SECONDS" -lt "$_end" ]; do
+      if timeout "$_secs" socat - "UNIX-CONNECT:/var/run/qemu-server/${_vmid}.serial" >>"$CAPTURE_TMP" 2>/dev/null; then
+        break
+      fi
+      sleep 1
+    done
+  ) &
+  CAPTURE_PID=$!
+}
+capture_collect() { # capture_collect [wait|now] – Ergebnis in $BOOT_LOG; "now" bricht das Warten ab
+  [ -n "${CAPTURE_PID:-}" ] || { BOOT_LOG=""; return 0; }
+  if [ "${1:-wait}" = "now" ]; then
+    kill "$CAPTURE_PID" >/dev/null 2>&1 || true
+  fi
+  wait "$CAPTURE_PID" 2>/dev/null || true
+  BOOT_LOG="$(cat "$CAPTURE_TMP" 2>/dev/null || true)"
+  printf '%s\n' "${BOOT_LOG:-}" >>"$LOG" 2>/dev/null || true
+  rm -f "$CAPTURE_TMP" 2>/dev/null || true
+  CAPTURE_PID=""
+}
+
+patch_grub_console() { # patch_grub_console <grub.cfg> – console=tty0+ttyS0 verifiziert eintragen; 0 = danach vorhanden
+  local f="$1"
+  grep -q 'console=ttyS0' "$f" 2>/dev/null && return 0
+  sed -i '/root=/s/$/ console=tty0 console=ttyS0,115200n8/' "$f" 2>>"$LOG" || return 1
+  grep -q 'console=ttyS0' "$f" 2>/dev/null && return 0
+  # Manche grub.cfg führen Kernel-Parameter ohne root= auf der linux-Zeile
+  sed -i '/^[[:space:]]*linuxefi\?[[:space:]]/s/$/ console=tty0 console=ttyS0,115200n8/' "$f" 2>>"$LOG" || return 1
+  grep -q 'console=ttyS0' "$f" 2>/dev/null
+}
+
 serial_verdict() { # $1=VMID  $2=Volid der Bootdisk  $3=Boot-Device (sata0|virtio0|scsi0)
   local vmid="$1" volid="${2:-<volid>}" bootdev="${3:-sata0}" alt_dev="virtio0"
   [ "$bootdev" = "virtio0" ] && alt_dev="scsi0"
@@ -382,10 +420,11 @@ doctor() {
                 warn "grub.cfg: nomodeset FEHLT – das ist der bekannte Grafik-Init-Hänger unter QEMU!"
                 if [ "$FIX" = "1" ]; then
                   cp -n "$grubcfg" "$grubcfg.orig" 2>>"$LOG" || true
-                  if sed -i 's/i915\.modeset=1/i915.modeset=0 nomodeset/' "$grubcfg" 2>>"$LOG"; then
-                    ok "FIX: nomodeset nachgetragen (Backup grub.cfg.orig)."; fixes=$((fixes+1))
+                  sed -i 's/i915\.modeset=1/i915.modeset=0 nomodeset/' "$grubcfg" 2>>"$LOG" || true
+                  if grep -q nomodeset "$grubcfg" 2>/dev/null; then
+                    ok "FIX: nomodeset nachgetragen (Backup grub.cfg.orig, verifiziert)."; fixes=$((fixes+1))
                   else
-                    warn "FIX nomodeset fehlgeschlagen."
+                    warn "FIX nomodeset NICHT wirksam – kein i915.modeset=1 in der grub.cfg gefunden (sed ohne Treffer). Kernel-Zeilen manuell prüfen."
                   fi
                 fi
               fi
@@ -405,16 +444,50 @@ doctor() {
               else
                 warn "grub.cfg: kein console=ttyS0 – Kernel-Log nur im noVNC sichtbar."
                 if [ "$FIX" = "1" ]; then
-                  if sed -i '/root=/s/$/ console=tty0 console=ttyS0,115200n8/' "$grubcfg" 2>>"$LOG"; then
-                    ok "FIX: console=tty0+ttyS0 ergänzt (Log im noVNC UND per qm terminal)."; fixes=$((fixes+1))
+                  if patch_grub_console "$grubcfg"; then
+                    ok "FIX: console=tty0+ttyS0 ergänzt (Log im noVNC UND per qm terminal, verifiziert)."; fixes=$((fixes+1))
                   else
-                    warn "FIX console fehlgeschlagen."
+                    warn "FIX console NICHT wirksam – keine root=/linux-Zeile in der grub.cfg getroffen. Datei manuell prüfen."
                   fi
                 fi
               fi
             else
               warn "efi/boot/grub.cfg auf der ESP nicht gefunden – Layout manuell prüfen:"
               echo "       kpartx -av $path && blkid | grep -i efi"
+            fi
+            # syslinux-Pfad (MBR-SeaBIOS; manche Images booten auch unter OVMF darüber)
+            local _nsys=0 _nser=0 _scfg
+            for _scfg in "$mnt"/syslinux/*.cfg "$mnt"/syslinux.cfg; do
+              [ -f "$_scfg" ] || continue
+              if grep -q "i915.modeset=1" "$_scfg" 2>/dev/null; then
+                if [ "$FIX" = "1" ]; then
+                  cp -n "$_scfg" "$_scfg.orig" 2>>"$LOG" || true
+                  if sed -i 's/i915\.modeset=1/i915.modeset=0 nomodeset/' "$_scfg" 2>>"$LOG" && grep -q nomodeset "$_scfg" 2>/dev/null; then
+                    _nsys=$((_nsys+1)); fixes=$((fixes+1))
+                  fi
+                else
+                  warn "syslinux: i915.modeset=1 aktiv in $(basename "$_scfg") – nomodeset fehlt (Fix: --doctor --fix)."
+                fi
+              fi
+              if grep -qE '^[[:space:]]*append ' "$_scfg" 2>/dev/null; then
+                if ! grep -q 'console=ttyS0' "$_scfg" 2>/dev/null; then
+                  if [ "$FIX" = "1" ]; then
+                    cp -n "$_scfg" "$_scfg.orig" 2>>"$LOG" || true
+                    if sed -i 's/^\([[:space:]]*append .*\)/\1 console=tty0 console=ttyS0,115200n8/' "$_scfg" 2>>"$LOG" && grep -q 'console=ttyS0' "$_scfg" 2>/dev/null; then
+                      _nser=$((_nser+1)); fixes=$((fixes+1))
+                    fi
+                  fi
+                elif ! grep -q 'console=tty0' "$_scfg" 2>/dev/null; then
+                  if [ "$FIX" = "1" ]; then
+                    if sed -i 's/console=ttyS0/console=tty0 console=ttyS0/' "$_scfg" 2>>"$LOG" && grep -q 'console=tty0' "$_scfg" 2>/dev/null; then
+                      _nser=$((_nser+1)); fixes=$((fixes+1))
+                    fi
+                  fi
+                fi
+              fi
+            done
+            if [ "$_nsys" -gt 0 ] || [ "$_nser" -gt 0 ]; then
+              ok "syslinux: nomodeset in ${_nsys} cfg, console in ${_nser} cfg nachgetragen (verifiziert)."
             fi
             umount "$mnt" 2>>"$LOG" || true
           else
@@ -434,20 +507,27 @@ doctor() {
   else
     warn "Keine Bootdisk (sata0/virtio0/scsi0) in der Config gefunden."
   fi
-  # Gepatchte ESP/Config greift erst nach Neustart – laufende VM einmal durchstarten
+  # Gepatchte ESP/Config greift erst nach Neustart – laufende VM einmal durchstarten.
+  # Capture wird VOR dem Start geöffnet, sonst sind die Boot-Zeilen schon verworfen.
   if [ "$FIX" = "1" ] && [ "${fixes:-0}" -ge 1 ]; then
     if [ "$(qm status "$vmid" 2>/dev/null | awk '/status:/ {print $2}')" = "running" ]; then
       log "Fixes angewendet ($fixes) – Neustart der VM, damit die neue Kernel-Config greift ..."
       qm stop "$vmid" >/dev/null 2>&1 || true
       qm wait "$vmid" --timeout 30 >/dev/null 2>&1 || true
-      if qm start "$vmid" >/dev/null 2>&1; then sleep 8; fi
+      if command -v socat >/dev/null; then capture_start "$vmid" 60; fi
+      qm start "$vmid" >/dev/null 2>&1 || warn "qm start nach Fixes fehlgeschlagen."
     fi
   fi
   running="$(qm status "$vmid" 2>/dev/null | awk '/status:/ {print $2}')"
   if [ "$running" = "running" ]; then
     if command -v socat >/dev/null; then
-      log "VM läuft – Capture 45s Kernel-Log von der seriellen Konsole ..."
-      capture_serial "$vmid" 45
+      if [ -n "${CAPTURE_PID:-}" ]; then
+        log "VM läuft – werte das Capture seit dem Neustart aus ..."
+        capture_collect wait
+      else
+        log "VM läuft – Capture 45s Kernel-Log von der seriellen Konsole ..."
+        capture_serial "$vmid" 45
+      fi
       serial_verdict "$vmid" "$volid" "${bootdev:-sata0}"
     else
       warn "socat fehlt (apt install socat) – Kernel-Log manuell: qm terminal $vmid"
@@ -456,14 +536,16 @@ doctor() {
     echo ""
     log "VM steht – Boot-Test: qm start $vmid  (oder Doctor mit --fix startet selbst)"
     if [ "$FIX" = "1" ]; then
+      [ -n "${CAPTURE_PID:-}" ] && capture_collect now
+      if command -v socat >/dev/null; then capture_start "$vmid" 60; fi
       if qm start "$vmid" >/dev/null 2>&1; then
-        sleep 8
         if command -v socat >/dev/null; then
-          log "Capture 45s Kernel-Log nach Start ..."
-          capture_serial "$vmid" 45
+          log "Capture läuft seit dem Start – werte 60s Kernel-Log aus ..."
+          capture_collect wait
           serial_verdict "$vmid" "$volid" "${bootdev:-sata0}"
         fi
       else
+        [ -n "${CAPTURE_PID:-}" ] && capture_collect now
         warn "qm start fehlgeschlagen."
       fi
     fi
@@ -970,6 +1052,9 @@ else
                 if grep -qE '^[[:space:]]*append ' "$cfg" 2>/dev/null && ! grep -q "console=ttyS0" "$cfg" 2>/dev/null; then
                   cp -n "$cfg" "$cfg.orig" 2>>"$LOG" || true
                   if sed -i 's/^\([[:space:]]*append .*\)/\1 console=tty0 console=ttyS0,115200n8/' "$cfg" 2>>"$LOG"; then NSER=$((NSER+1)); fi
+                elif grep -qE '^[[:space:]]*append ' "$cfg" 2>/dev/null && grep -q "console=ttyS0" "$cfg" 2>/dev/null && ! grep -q "console=tty0" "$cfg" 2>/dev/null; then
+                  cp -n "$cfg" "$cfg.orig" 2>>"$LOG" || true
+                  if sed -i 's/console=ttyS0/console=tty0 console=ttyS0/' "$cfg" 2>>"$LOG"; then NSER=$((NSER+1)); fi
                 fi
               done
               ok "Serial-Tweak: $NSER cfg-Datei(en) mit console=ttyS0 (Kernel-Log per 'qm terminal $VMID' lesbar)."
@@ -978,10 +1063,10 @@ else
               # Bewusst DOPPELT: tty0 (noVNC) + ttyS0 (qm terminal) – nur ttyS0 allein
               # würde noVNC schwarz lassen und wirkt wie ein Hänger.
               if [ -n "${GRUBCFG:-}" ] && [ -f "$GRUBCFG" ] && ! grep -q "console=ttyS0" "$GRUBCFG" 2>/dev/null; then
-                if sed -i '/root=/s/$/ console=tty0 console=ttyS0,115200n8/' "$GRUBCFG" 2>>"$LOG"; then
-                  ok "grub.cfg: console=tty0+ttyS0 ergänzt (Kernel-Log im noVNC UND per 'qm terminal $VMID')."
+                if patch_grub_console "$GRUBCFG"; then
+                  ok "grub.cfg: console=tty0+ttyS0 ergänzt (Kernel-Log im noVNC UND per 'qm terminal $VMID', verifiziert)."
                 else
-                  warn "grub.cfg Serial-Patch fehlgeschlagen – Kernel-Log nur im noVNC sichtbar."
+                  warn "grub.cfg Serial-Patch NICHT wirksam – keine root=/linux-Zeile getroffen. Kernel-Log nur im noVNC sichtbar."
                 fi
               fi
             fi
@@ -1026,11 +1111,21 @@ if [ "$START" = "1" ]; then
     echo "[DRY] qm start $VMID"
     echo "[DRY] qm status $VMID"
   else
+    # Boot-Watch-Capture VOR dem Start öffnen – sonst sind die Boot-Zeilen verworfen
+    if [ "${SERIAL_CONSOLE:-0}" = "1" ] && command -v socat >/dev/null; then
+      capture_start "$VMID" 65
+    fi
     run qm start "$VMID" 2>&1 | tee -a "$LOG" || warn "qm start meldete Fehler – qm status $VMID prüfen (Grafik-Init kann Minuten dauern)."
     sleep 5
     run qm status "$VMID" 2>&1 | tee -a "$LOG"
     if qm status "$VMID" 2>/dev/null | grep -q "status: running"; then
       ok "VM läuft (qm status = running)."
+      # Boot-Watch jetzt auswerten (Capture läuft seit dem Start, sammelt weiter)
+      if [ -n "${CAPTURE_PID:-}" ]; then
+        log "Boot-Watch: werte das Kernel-Log-Capture seit dem Start aus (60 s Fenster, noVNC zeigt parallel) ..."
+        capture_collect wait
+        serial_verdict "$VMID" "${UNUSED:-}" "${BOOT_DEV:-sata0}"
+      fi
       # IP via ARP/Neightable ermitteln (FygoOS hat keinen qemu-guest-agent,
       # daher DHCP-Lease aus der Host-Neightable der Bridge lesen).
       # MAC generisch aus net0 (virtio=... UND e1000=...), sonst findet der
@@ -1056,12 +1151,7 @@ if [ "$START" = "1" ]; then
       fi
     else
       warn "VM läuft (noch) nicht – Ausgabe oben + Log prüfen: $LOG"
-    fi
-    # Boot-Watch: Kernel-Log seriell mitlesen und automatisch auswerten (nur wenn die VM wirklich läuft)
-    if [ "${SERIAL_CONSOLE:-0}" = "1" ] && command -v socat >/dev/null && qm status "$VMID" 2>/dev/null | grep -q "status: running"; then
-      log "Boot-Watch: lese 60s Kernel-Log von der seriellen Konsole (noVNC zeigt parallel weiter) ..."
-      capture_serial "$VMID" 60
-      serial_verdict "$VMID" "${UNUSED:-}" "${BOOT_DEV:-sata0}"
+      [ -n "${CAPTURE_PID:-}" ] && capture_collect now
     fi
   fi
 fi
