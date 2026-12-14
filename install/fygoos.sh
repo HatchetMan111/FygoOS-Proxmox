@@ -220,7 +220,10 @@ fi
 # ---------- Diagnose: Kernel-Log seriell auswerten (Doctor + Boot-Watch) ----------
 find_esp_map() { # find_esp_map <disk-device> – ESP gerätespezifisch über kpartx finden
   # NICHT global per blkid greppen: Host-ESP oder fremde VM-Partitionen würden sonst fälschlich getroffen.
-  local disk="$1" map dev label maps
+  # Stufe 1: PARTLABEL der Platte (EFI-SYSTEM / EFI System / ESP).
+  # Stufe 2 (Fallback): erste FAT-Partition DIESER Platte – die ESP ist per Spec FAT32;
+  #   der Aufrufer mountet sie danach und verifiziert per grub.cfg-Suche, bevor gepatcht wird.
+  local disk="$1" map dev label type maps first_vfat=""
   maps="$(kpartx -l "$disk" 2>/dev/null | awk '{print $1}' || true)"
   while IFS= read -r map; do
     [ -n "$map" ] || continue
@@ -228,10 +231,30 @@ find_esp_map() { # find_esp_map <disk-device> – ESP gerätespezifisch über kp
     [ -e "$dev" ] || continue
     label="$(blkid -p -o value -s PARTLABEL "$dev" 2>/dev/null || true)"
     case "${label,,}" in
-      efi-system|'efi system') printf '%s\n' "$dev"; return 0 ;;
+      efi-system|'efi system'|esp) printf '%s\n' "$dev"; return 0 ;;
     esac
+    if [ -z "$first_vfat" ]; then
+      type="$(blkid -p -o value -s TYPE "$dev" 2>/dev/null || true)"
+      case "${type,,}" in vfat) first_vfat="$dev" ;; esac
+    fi
   done <<< "$maps"
+  if [ -n "$first_vfat" ]; then
+    printf '%s\n' "$first_vfat"
+    return 0
+  fi
   return 1
+}
+
+describe_partitions() { # describe_partitions <disk-device> – Diagnose: Label+Typ jeder Partition (fürs Paste)
+  local disk="$1" map dev label type maps
+  maps="$(kpartx -l "$disk" 2>/dev/null | awk '{print $1}' || true)"
+  while IFS= read -r map; do
+    [ -n "$map" ] || continue
+    dev="/dev/mapper/$map"
+    label="$(blkid -p -o value -s PARTLABEL "$dev" 2>/dev/null || true)"
+    type="$(blkid -p -o value -s TYPE "$dev" 2>/dev/null || true)"
+    printf '     %s: PARTLABEL="%s" TYPE=%s\n' "$dev" "${label:-<keine>}" "${type:-<keine>}"
+  done <<< "$maps"
 }
 
 capture_serial() { # capture_serial <VMID> <sekunden> – Kernel-Log in $BOOT_LOG + ins Logfile
@@ -398,7 +421,8 @@ doctor() {
             warn "ESP-Mount fehlgeschlagen ($esp_map)."
           fi
         else
-          warn "EFI-SYSTEM-Partition auf dieser Platte nicht gefunden (kpartx -l geprüft) – Image-Layout ungewöhnlich."
+          warn "ESP auf dieser Platte nicht gefunden (PARTLABEL + FAT geprüft) – Partitionsliste der Platte:"
+          describe_partitions "$path"
         fi
         kpartx -d "$path" >>"$LOG" 2>&1 || true
       else
@@ -908,7 +932,8 @@ else
     elif kpartx -av "$DISK_DEV" >>"$LOG" 2>&1; then
       ESP_MAP="$(find_esp_map "$DISK_DEV" || true)"
       if [ -z "${ESP_MAP:-}" ]; then
-        warn "EFI-SYSTEM-Partition auf dieser Platte nicht gefunden – GRUB-Tweak übersprungen."
+        warn "ESP auf dieser Platte nicht gefunden (PARTLABEL + FAT geprüft) – GRUB-Tweak übersprungen. Partitionsliste:"
+        describe_partitions "$DISK_DEV"
       else
         MNT="$TMPDIR_WORK/esp"
         mkdir -p "$MNT"
