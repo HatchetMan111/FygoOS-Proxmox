@@ -32,6 +32,8 @@
 #   per PCI-Passthrough (im Forum: RX550). Dieses Script automatisiert den bewährten
 #   Pfad, kann fehlenden GPU-Support aber nicht wegzaubern.
 set -euo pipefail
+# errtrace: ERR-Trap (die()) erbt auch in Funktionen – sonst schluckt run() Fehler still
+set -E
 
 # ---------------- Variablen (oben, per ENV oder Flag übersteuerbar) ----------------
 VMID="${VMID:-}"                       # leer = nächste freie ID via pvesh get /cluster/nextid
@@ -457,28 +459,34 @@ if [ "${SERIAL_CONSOLE:-0}" = "1" ] && [ "$DRY_RUN" != "1" ]; then
 fi
 
 # ---------- nächste freie VMID (Default; Kollision wird nach den Prompts geprüft) ----------
+vmid_taken() { # VM- UND LXC-IDs teilen sich einen Nummernraum – beide prüfen!
+  local cand="$1"
+  qm status "$cand" >/dev/null 2>&1 && return 0
+  [ -e "/etc/pve/qemu-server/${cand}.conf" ] && return 0
+  [ -e "/etc/pve/lxc/${cand}.conf" ] && return 0
+  if command -v pct >/dev/null 2>&1; then
+    pct status "$cand" >/dev/null 2>&1 && return 0
+  fi
+  return 1
+}
 ensure_vmid_free() {
-  if qm status "$VMID" >/dev/null 2>&1 || [ -e "/etc/pve/qemu-server/${VMID}.conf" ]; then
+  if vmid_taken "$VMID"; then
     FREE_ID="$(pvesh get /cluster/nextid 2>>"$LOG" || true)"
-    if [ -n "${FREE_ID:-}" ] && [ "$FREE_ID" != "$VMID" ]; then
-      warn "VMID $VMID belegt – weiche auf freie ID $FREE_ID aus."
+    if [ -n "${FREE_ID:-}" ] && [ "$FREE_ID" != "$VMID" ] && ! vmid_taken "$FREE_ID"; then
+      warn "VMID $VMID belegt (VM oder LXC) – weiche auf freie ID $FREE_ID aus (pvesh)."
       VMID="$FREE_ID"
     else
       for cand in $(seq 100 999); do
-        if ! qm status "$cand" >/dev/null 2>&1 && [ ! -e "/etc/pve/qemu-server/${cand}.conf" ]; then
-          warn "VMID $VMID belegt – weiche auf freie ID $cand aus (Scan)."
+        if ! vmid_taken "$cand"; then
+          warn "VMID $VMID belegt (VM oder LXC) – weiche auf freie ID $cand aus (Scan)."
           VMID="$cand"
           break
         fi
       done
     fi
   fi
-  if qm status "$VMID" >/dev/null 2>&1 || [ -e "/etc/pve/qemu-server/${VMID}.conf" ]; then
-    echo "[XX] VMID $VMID ist belegt und keine freie ID gefunden – bitte --vmid <frei> setzen." >&2
-    exit 1
-  fi
-  if [ -e "/etc/pve/qemu-server/${VMID}.conf" ]; then
-    echo "[XX] /etc/pve/qemu-server/${VMID}.conf existiert bereits – breche ab (idempotent, nichts überschrieben)." >&2
+  if vmid_taken "$VMID"; then
+    echo "[XX] VMID $VMID ist belegt (VM oder LXC) und keine freie ID gefunden – bitte --vmid <frei> setzen." >&2
     exit 1
   fi
 }
@@ -496,7 +504,7 @@ if [ -z "$VMID" ]; then
     warn "pvesh nextid fehlgeschlagen – scanne 100..999."
     VMID=""
     for cand in $(seq 100 999); do
-      if ! qm status "$cand" >/dev/null 2>&1 && [ ! -e "/etc/pve/qemu-server/${cand}.conf" ]; then
+      if ! vmid_taken "$cand"; then
         VMID="$cand"; break
       fi
     done
@@ -819,6 +827,10 @@ else
   fi
 fi
 
+# VMID direkt vor dem Anlegen ERNEUT prüfen: Zwischen nextid und hier liegt der
+# (mehrminütige) Download – die ID kann inzwischen belegt worden sein (VM/LXC).
+ensure_vmid_free
+
 # ---------- VM anlegen ----------
 run qm create "$VMID" --name "$NAME" --ostype l26 \
   --cores "$CORES" --cpu "$CPU_TYPE" --memory "$RAM" --balloon 0 \
@@ -826,7 +838,7 @@ run qm create "$VMID" --name "$NAME" --ostype l26 \
   --scsihw virtio-scsi-pci \
   --net0 "$NIC,bridge=$BRIDGE" \
   --vga "$VGA" \
-  --onboot 1 --agent enabled=0
+  --onboot 1 --agent enabled=0 || die "VM $VMID anlegen fehlgeschlagen – ID evtl. belegt (VM/LXC, z. B. während des Downloads erstellt). Freie ID: ohne --vmid neu starten oder --vmid <freie ID> setzen."
 VM_CREATED=1
 
 # EFI-Disk für OVMF (nötig zum Booten). pre-enrolled-keys=0 ist Pflicht:
