@@ -45,10 +45,13 @@ STORAGE="${STORAGE:-}"                 # leer = Auto-Erkennung (local-lvm > loca
 BRIDGE="${BRIDGE:-}"                   # leer = vmbr0 falls vorhanden, sonst erste vmbr*
 NIC="${NIC:-virtio}"                   # virtio (Default) oder e1000 (Fallback falls FygoOS kein Netz bekommt)
 # Welche FydeOS-for-PC-Variante (Host-CPU/GPU passend wählen!):
-#   auto   = per lscpu erkennen (AMD -> apu, Celeron/Pentium -> slim, sonst Intel -> iris)
+#   auto   = per lscpu erkennen (AMD -> apu, Celeron/Pentium -> iris, sonst Intel -> iris)
 #   apu    = AMD-Grafik (AMD- oder Intel-CPU ab ~2011 + AMD-GPU) – Direkt-Link v23, SHA-256-Prüfung
-#   iris   = Intel Modern (Intel Core 6.-14. Gen mit HD/UHD/Xe) – Direkt-Link v23, SHA-256-Prüfung
-#   slim   = Intel Slim (Celeron/Pentium ca. 2015-2019, z. B. J4105) – Direkt-Link v23, SHA-256-Prüfung
+#   iris   = Intel Modern (Intel Core 6.-14. Gen mit HD/UHD/Xe) – Direkt-Link v23, SHA-256-Prüfung.
+#            Auch der Default für Celeron/Pentium (UHD 600 ist Gen9/Iris-Klasse) – das slim-Image
+#            hängt auf manchen QEMU-Hosts schon im Bootloader, bevor der Kernel startet (Livefall).
+#   slim   = Intel Slim (Celeron/Pentium ca. 2015-2019, z. B. J4105) – Direkt-Link v23, SHA-256-Prüfung.
+#            Nur explizit wählen; auto nimmt bewusst iris.
 #   legacy = Intel Legacy (Core 3.-5. Gen, supportet FydeOS nicht mehr) – KEIN Direkt-Link:
 #            .bin.zip manuell laden, per scp nach /var/tmp kopieren und per
 #            --image-url file:///var/tmp/<datei>.bin.zip übergeben.
@@ -62,7 +65,7 @@ BIOS="${BIOS:-ovmf}"                   # ovmf (UEFI, Standard) oder seabios (Exp
 BOOT_DISK="${BOOT_DISK:-sata}"         # sata (Forum-bewährt) | virtio | scsi – OVMF sieht nicht jeden Controller als Boot-Device
 VGA="${VGA:-std}"                      # Falls schwarz: hinterher "qm set VMID --vga none" + GPU-Passthrough
 GRUB_TWEAK="${GRUB_TWEAK:-1}"          # 1 = i915.modeset=1 -> "i915.modeset=0 nomodeset" in ESP/grub.cfg (QEMU hat keine Intel-GPU; dm-verity bleibt unangetastet). 0 = ESP unverändert lassen.
-SERIAL_CONSOLE="${SERIAL_CONSOLE:-0}"  # 1 = Kernel-Log DOPPELT (console=tty0 + ttyS0 in grub.cfg/syslinux + qm serial0) – noVNC und "qm terminal VMID". Standard aus.
+SERIAL_CONSOLE="${SERIAL_CONSOLE:-1}"  # 1 = Kernel-Log DOPPELT (console=tty0 + ttyS0 in grub.cfg/syslinux + qm serial0) + Boot-Watch – Standard AN, damit ein Hänger nicht blind bleibt. 0 = aus.
 HEADLESS="${HEADLESS:-0}"              # 1 = Server-Modus ohne Desktop: VGA=none + SERIAL_CONSOLE=1 (Zugriff per "qm terminal VMID" bzw. SSH). Kein noVNC-Bild!
 START="${START:-1}"                    # 1 = VM nach Erstellung starten, 0 = nur anlegen
 DRY_RUN="${DRY_RUN:-0}"                # 1 = nur Befehle zeigen
@@ -133,7 +136,7 @@ Steuerung:
   --dry-run            zeigt nur qm-Befehle, ändert nichts
   --debug              bash -x-Trace, Log unter /tmp/fygoos-install-*.log
   --no-start|--manual  nur VM hinstellen, Start + Konsole manuell
-  --serial-console     Kernel-Log auf seriell (lesen per "qm terminal VMID")
+  --serial-console     Kernel-Log auf seriell (lesen per "qm terminal VMID"; Standard: an, per SERIAL_CONSOLE=0 aus)
   --headless           Server-Modus: VGA=none + serielle Konsole
   --no-grub-tweak      ESP/grub.cfg unverändert lassen (Default: nomodeset aktiv)
   --doctor             bestehende VM nur diagnostizieren (braucht --vmid; prüft RAM/efidisk/
@@ -312,6 +315,8 @@ serial_verdict() { # $1=VMID  $2=Volid der Bootdisk  $3=Boot-Device (sata0|virti
     echo "     oder console=ttyS0 fehlt in grub.cfg (--doctor prüft das)."
     echo "     Hinweis: Läuft die VM schon länger, kann seriell still sein (Kernel meldet nur beim Boot)."
     echo "     Dann VM neu starten und Capture wiederholen, bevor Schlüsse gezogen werden."
+    echo "     Falls mit der slim-Variante installiert: slim hängt auf manchen Hosts schon im Bootloader"
+    echo "     (vor jeder Kernel-Zeile) – Neuinstallation mit VARIANT=iris testen (auch für Celeron-Hosts)."
     echo "     Nächster Versuch – Bootdisk auf anderen Controller legen (aktuell: $bootdev):"
     echo "       qm shutdown $vmid && qm wait $vmid --timeout 30"
     echo "       qm set $vmid --delete $bootdev"
@@ -740,7 +745,9 @@ if [ "$VARIANT" = "auto" ]; then
   if echo "$CPUINFO" | grep -qi "AuthenticAMD"; then
     VARIANT="apu"; log "CPU-Erkennung: AMD -> Variante apu"
   elif echo "$CPUINFO" | grep -qiE "celeron|pentium"; then
-    VARIANT="slim"; log "CPU-Erkennung: Celeron/Pentium -> Variante slim (Intel Slim, z. B. J4105)"
+    # Bewusst iris statt slim: Die UHD 600 (Gen9) ist Iris-Klasse; das slim-Image haengt auf
+    # manchen QEMU-Hosts schon im Bootloader, bevor der Kernel startet (Livefall VM 122).
+    VARIANT="iris"; log "CPU-Erkennung: Celeron/Pentium -> Variante iris (UHD 600 = Gen9/Iris-Klasse; slim nur explizit per --variant slim)"
   elif echo "$CPUINFO" | grep -qi "GenuineIntel"; then
     VARIANT="iris"; log "CPU-Erkennung: Intel -> Variante iris (Core 6.-14. Gen). Bei Core 3.-5. Gen: --variant legacy + IMAGE_URL von https://fydeos.io/download/pc/intel-hd/"
   else

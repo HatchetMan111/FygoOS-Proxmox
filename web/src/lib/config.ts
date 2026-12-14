@@ -42,7 +42,7 @@ export const DEFAULTS: FygoConfig = {
   bootDisk: 'sata',
   vga: 'std',
   grubTweak: true,
-  serialConsole: false,
+  serialConsole: true, // Script-Default ist seit dem Audit ebenfalls an (Boot-Watch)
   headless: false,
   dryRun: false,
   unattended: false,
@@ -66,7 +66,7 @@ export const VARIANTS: VariantInfo[] = [
     label: 'auto',
     cpu: 'jede CPU',
     gpu: 'automatisch',
-    note: 'Erkennt per lscpu: AMD → apu, Celeron/Pentium → slim, sonst Intel → iris. Standard-Empfehlung.',
+    note: 'Erkennt per lscpu: AMD → apu, Celeron/Pentium → iris (UHD 600 = Gen9), sonst Intel → iris. Standard-Empfehlung.',
   },
   {
     key: 'apu',
@@ -87,7 +87,7 @@ export const VARIANTS: VariantInfo[] = [
     label: 'slim',
     cpu: 'Intel Celeron/Pentium ~2015–2019 (z. B. J4105)',
     gpu: 'UHD 600',
-    note: 'v23-Direktlink, SHA-256-Prüfung aktiv.',
+    note: 'v23-Direktlink, SHA-256-Prüfung aktiv. Achtung: Hängt auf manchen QEMU-Hosts schon im Bootloader (Livefall) – für Celeron-Hosts lieber iris.',
   },
   {
     key: 'legacy',

@@ -143,7 +143,7 @@ export function computeHints(cfg: FygoConfig): Hint[] {
     add('info', 'Dry-Run: es wird nichts geändert, nur die qm-Befehle werden gezeigt.')
   }
   if (cfg.variant === 'auto') {
-    add('info', 'auto erkennt die CPU per lscpu: AMD → apu, Celeron/Pentium → slim, sonst Intel → iris.')
+    add('info', 'auto erkennt die CPU per lscpu: AMD → apu, Celeron/Pentium → iris (Gen9/UHD 600), sonst Intel → iris.')
   }
   if (cfg.imageUrl.trim() !== '') {
     add('info', 'Eigene Image-URL schlägt die Variante immer.')

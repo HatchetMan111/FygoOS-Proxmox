@@ -43,7 +43,7 @@ bash fygoos.sh --no-start  # nur anlegen, nicht starten
 |---|---|
 | VM-Name | `fygoos` |
 | Zweck | FygoOS/FydeOS als Desktop-VM (ChromeOS-artig, inkl. Android-/Linux-Support) |
-| Image | FydeOS-for-PC **v23** per `VARIANT`: `auto` (Default, `lscpu`: AMD→`apu`, Celeron/Pentium→`slim`, sonst Intel→`iris`), dazu SHA-256-Prüfung nach Download. `legacy` nur mit eigener `--image-url` (`.bin.zip` manuell laden, per `scp` nach `/var/tmp`, dann `IMAGE_URL=file:///var/tmp/<datei>.bin.zip`) – eigene URL schlägt die Variante immer |
+| Image | FydeOS-for-PC **v23** per `VARIANT`: `auto` (Default, `lscpu`: AMD→`apu`, Celeron/Pentium→`iris` (UHD 600 = Gen9), sonst Intel→`iris`), dazu SHA-256-Prüfung nach Download. `slim` nur explizit wählen (hängt auf manchen QEMU-Hosts schon im Bootloader – Livefall). `legacy` nur mit eigener `--image-url` (`.bin.zip` manuell laden, per `scp` nach `/var/tmp`, dann `IMAGE_URL=file:///var/tmp/<datei>.bin.zip`) – eigene URL schlägt die Variante immer |
 | Image-Format | v23 `.bin.zip` (per `unzip`, inkl. SHA-256-Prüfung); eigene `.img.xz`-URL entpackt per `xz -d` – **kein** `.ova` (nur VMware, bootet unter KVM meist nicht) |
 | Standard-Ressourcen | 4 vCPU (Typ `host`) / 8192 MB RAM / 32 GB Disk (RAM bewusst hoch: 2 GB = Reboot-Loop, 4096 teils Hänger) |
 | NIC | `virtio` (Default), Fallback `--nic e1000` falls die VM kein Netz bekommt |
@@ -52,16 +52,16 @@ bash fygoos.sh --no-start  # nur anlegen, nicht starten
 
 Das Skript (`set -euo pipefail`, `trap ERR` mit Befehl+Zeile+Exit-Code) installiert fehlende Helfer (`curl`/`xz`/`unzip`/`kpartx`/`sgdisk`/`socat`) bei Bedarf automatisch per apt nach:
 1. prüft root/`qm`/`pvesh`/`pvesm`, nimmt die nächste freie VMID, erkennt Storage (`local-lvm` > `local-zfs` > `local`) und Bridge (`vmbr0`),
-2. löst die Variante auf (`auto` per `lscpu`: AMD→`apu`, Celeron/Pentium→`slim`, sonst Intel→`iris`; eigene `--image-url` gewinnt immer) und prüft die URL per Preflight **vor** `qm create` (`file://`-Pfade werden im Dateisystem geprüft),
+2. löst die Variante auf (`auto` per `lscpu`: AMD→`apu`, Celeron/Pentium→`iris`, sonst Intel→`iris`; eigene `--image-url` gewinnt immer) und prüft die URL per Preflight **vor** `qm create` (`file://`-Pfade werden im Dateisystem geprüft),
 3. **lädt und entpackt das Image vor der VM-Erstellung** (`.bin.zip` per `unzip` mit SHA-256-Hartprüfung, `.img.xz` per `xz -d` mit `xz -t`, unkomprimierte `.img/.raw/.bin` direkt) – ein kaputter Download hinterlässt keine VM-Leiche,
 4. erstellt die VM (`ostype l26`, `cpu host`, UEFI+efidisk ohne Secure-Boot-Keys, Netz je nach `--nic`, `vga std`, Guest-Agent aus, `onboot: 1`) und importiert die Disk per `qm disk import` als Bootdisk (Default `sata0`, Boot-Order gesetzt, auf Zielgröße erweitert),
 5. **GRUB-/syslinux-Tweak** (Default an, `--no-grub-tweak` zum Abschalten): mappt die ESP per `kpartx` **gerätespezifisch** (kein globales `blkid`-Greppen – keine fremde EFI-Partition wird getroffen), sichert `grub.cfg` + `syslinux/*.cfg` als `*.orig` (ohne Überschreiben) und ersetzt `i915.modeset=1` durch `i915.modeset=0 nomodeset` (QEMU hat keine Intel-GPU; dm-verity bleibt unangetastet – der syslinux-Teil ist der SeaBIOS-Bootpfad) – best-effort, bricht die Installation bei Fehlern nicht ab; der tatsächliche Patch-Status steht in der Schlussbilanz,
-6. verifiziert `qm config` (Bootdisk vorhanden; `onboot` wird bei Fehlen nachgesetzt statt nur behauptet) und `qm status` (running), sucht bis 90 s per ARP die DHCP-IP, liest mit **Boot-Watch** 60 s Kernel-Log seriell ein und wertet es aus (nur mit `SERIAL_CONSOLE=1`) – bekannte Fehlermuster bekommen die Fix-Befehle direkt ins Terminal gedruckt.
+6. verifiziert `qm config` (Bootdisk vorhanden; `onboot` wird bei Fehlen nachgesetzt statt nur behauptet) und `qm status` (running), liest mit dem **Boot-Watch** ab dem Start 65 s Kernel-Log seriell ein und wertet es aus (Standard an; mit `SERIAL_CONSOLE=0` aus) und sucht bis 90 s per ARP die DHCP-IP – bekannte Fehlermuster bekommen die Fix-Befehle direkt ins Terminal gedruckt.
 
 ## Kernel hängt? Serial-Console-Debug
 
 ```bash
-bash fygoos.sh --serial-console   # oder SERIAL_CONSOLE=1 ...
+bash fygoos.sh --serial-console   # oder SERIAL_CONSOLE=1 (ist inzwischen Default; SERIAL_CONSOLE=0 = aus)
 qm terminal <VMID>                # Kernel-Log live (Beenden: Ctrl+O)
 # nicht-interaktiv mitschneiden:
 timeout 60 socat - UNIX-CONNECT:/var/run/qemu-server/<VMID>.serial
@@ -91,7 +91,7 @@ Setzt `VGA=none` + `SERIAL_CONSOLE=1` (die serielle Konsole und der Boot-Watch l
 ```bash
 qm stop <ID> && qm destroy <ID> --purge   # alte VM weg (spart Thin-Pool-Platz)
 VARIANT=auto NIC=e1000 VGA=virtio BIOS=seabios bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/FygoOS-Proxmox/main/install/fygoos.sh)"
-# VARIANT: auto (Default, lscpu: AMD→apu, Celeron/Pentium→slim, Intel→iris) | apu | iris | slim | legacy
+# VARIANT: auto (Default, lscpu: AMD→apu, Celeron/Pentium→iris, Intel→iris) | apu | iris | slim (explizit) | legacy
 #          nur legacy hat keinen Direkt-Link → .bin.zip manuell laden, scp nach /var/tmp,
 #          dann IMAGE_URL=file:///var/tmp/<datei>.bin.zip ...
 # GRUB-Tweak abschalten: GRUB_TWEAK=0 ...  bzw.  bash fygoos.sh --no-grub-tweak
