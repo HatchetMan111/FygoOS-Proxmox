@@ -973,7 +973,19 @@ case "$IMG_BASENAME" in
   *) warn "Unerwartete Endung ($IMG_BASENAME) – erwarte .img.xz oder .bin.zip. Versuche es trotzdem."; RAW_FILE="$TMPDIR_WORK/image.img";;
 esac
 
-if [ -n "${ZIP_FILE:-}" ]; then
+# Resume ohne ZIP-Cache: nach verifiziertem Entpacken wird das ZIP gelöscht (Platz!) und
+# die erwartete Größe in <raw>.size gemerkt. Passt die Größe, ist weder Download noch
+# Entpacken nötig – auch wenn das ZIP nicht mehr da ist.
+ZIP_RESUMED=0
+if [ -n "${ZIP_FILE:-}" ] && [ "$DRY_RUN" != "1" ] && [ -s "$RAW_FILE" ] && [ -s "${RAW_FILE}.size" ] \
+   && [ "$(raw_size_of "$RAW_FILE")" = "$(cat "${RAW_FILE}.size" 2>/dev/null || true)" ]; then
+  ZIP_RESUMED=1
+  ok "Entpacktes Image vorhanden und vollständig ($RAW_FILE, $(raw_size_of "$RAW_FILE") Bytes) – kein Download/Entpacken nötig."
+  log "Image-Typ: $(file -b "$RAW_FILE" 2>/dev/null || echo unbekannt)"
+  sha256sum "$RAW_FILE" 2>/dev/null | tee -a "$LOG" || true
+fi
+
+if [ -n "${ZIP_FILE:-}" ] && [ "$ZIP_RESUMED" = "0" ]; then
   # v20+: .bin.zip (Direktlink, oder manuell per scp nach /var/tmp + file://-URL)
   # Nur Größe prüfen reicht NICHT (abgebrochene Downloads!) – unzip -l liest nur das
   # Zentralverzeichnis am Dateiende und entlarvt Stümpfe in Sekunden.
@@ -1066,6 +1078,18 @@ if [ -n "${ZIP_FILE:-}" ]; then
         echo "[XX] Entpacktes Image hat $(raw_size_of "$RAW_FILE") statt $EXPECT_RAW_SIZE Bytes – lösche $RAW_FILE (ZIP bleibt)." | tee -a "$LOG" >&2
         rm -f "$RAW_FILE"
         exit 1
+      fi
+    fi
+    # Größe verifiziert: Sidecar schreiben und das ZIP freigeben – auf knappen Hosts
+    # (z. B. local-Root) fehlt sonst der Platz für den Disk-Import.
+    if [ -n "${EXPECT_RAW_SIZE:-}" ] && [ -s "$RAW_FILE" ] && [ "$(raw_size_of "$RAW_FILE")" = "$EXPECT_RAW_SIZE" ]; then
+      printf '%s\n' "$EXPECT_RAW_SIZE" > "${RAW_FILE}.size" 2>/dev/null || true
+      if [ -s "$ZIP_FILE" ]; then
+        ZIP_KIB=$(( ($(raw_size_of "$ZIP_FILE") + 1023) / 1024 ))
+        if rm -f "$ZIP_FILE"; then
+          ok "ZIP-Cache nach verifiziertem Entpacken gelöscht ($(kib_to_gib "$ZIP_KIB") GB frei; entpacktes Image bleibt)."
+          ZIP_FILE=""
+        fi
       fi
     fi
     log "Image-Typ: $(file -b "$RAW_FILE" 2>/dev/null || echo unbekannt)"
@@ -1392,7 +1416,7 @@ fi
 # Aufräumen nur bei Erfolg (bei Fehler Dateien für Re-Analyse liegen lassen)
 if [ "$DRY_RUN" = "0" ] && [ -n "${RAW_FILE:-}" ] && [ -f "$RAW_FILE" ]; then
   log "Räume $TMPDIR_WORK auf (Image-Cache wird gelöscht, VM-Disk bleibt auf $STORAGE) ..."
-  rm -f "$RAW_FILE" ${XZ_FILE:+$XZ_FILE} ${ZIP_FILE:+$ZIP_FILE} 2>/dev/null || true
+  rm -f "$RAW_FILE" "${RAW_FILE}.size" ${XZ_FILE:+$XZ_FILE} ${ZIP_FILE:+$ZIP_FILE} 2>/dev/null || true
 fi
 
 # Echten Patch-Status aus dem Verlauf zeigen (nicht nur die Flag-Annahme)
