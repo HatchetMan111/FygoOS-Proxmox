@@ -35,7 +35,7 @@ export const DEFAULTS: FygoConfig = {
   disk: 32,
   storage: '',
   bridge: '',
-  nic: 'virtio',
+  nic: 'e1000',
   cpuType: 'host',
   variant: 'auto',
   bios: 'ovmf',

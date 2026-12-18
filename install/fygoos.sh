@@ -24,13 +24,13 @@
 # Warum VM statt LXC: FygoOS ist ein vollständiges ChromeOS-artiges Desktop-OS
 # (eigener Kernel, Android-/Linux-Container). Das läuft nicht in einem LXC.
 #
-# Bekannte Einschränkung (ehrlich, aus dem Forum):
+# Bekannte Einschränkung (ehrlich, aus dem Forum + Live-Test):
 #   FydeOS/FygoOS supportet offiziell nur VMware (.ova) bzw. Bare-Metal-PC-Images.
-#   Unter KVM/QEMU bleibt der Boot häufig beim Grafik-Init hängen (mit 2 GB rebootet
-#   die VM, mit viel RAM bleibt sie teils stehen). Bewährt: CPU-Typ "host", UEFI/OVMF,
-#   viel RAM – und falls der Bildschirm schwarz bleibt: --vga none + physische GPU
-#   per PCI-Passthrough (im Forum: RX550). Dieses Script automatisiert den bewährten
-#   Pfad, kann fehlenden GPU-Support aber nicht wegzaubern.
+#   Die v23-PC-Images bringen keinen DRM-/Framebuffer-Treiber für QEMU-VGA mit (nur i915,
+#   nouveau, udl) – im noVNC erscheint ohne physische GPU nur das OVMF-Logo/der Spinner,
+#   obwohl das OS bootet. Für einen Desktop: --vga none + echte GPU per PCI-Passthrough
+#   (--hostpci0 <PCI>,pcie=1, im Forum: RX550). Außerdem fehlen virtio_net (deshalb ist
+#   NIC=e1000 Default) und ein eingebauter VirtIO-Block-Treiber (Bootdisk sata0 Default).
 set -euo pipefail
 # errtrace: ERR-Trap (die()) erbt auch in Funktionen – sonst schluckt run() Fehler still
 set -E
@@ -43,7 +43,7 @@ RAM="${RAM:-8192}"                     # MB; Forum: 2 GB = Reboot-Loop, 4096 tei
 DISK="${DISK:-32}"                     # GB, Zielgröße nach qm resize
 STORAGE="${STORAGE:-}"                 # leer = Auto-Erkennung (local-lvm > local-zfs > local > erstbeste)
 BRIDGE="${BRIDGE:-}"                   # leer = vmbr0 falls vorhanden, sonst erste vmbr*
-NIC="${NIC:-virtio}"                   # virtio (Default) oder e1000 (Fallback falls FygoOS kein Netz bekommt)
+NIC="${NIC:-e1000}"                    # e1000 (Default: FydeOS-PC-Images haben keinen virtio_net-Treiber) oder virtio (experimentell)
 # Welche FydeOS-for-PC-Variante (Host-CPU/GPU passend wählen!):
 #   auto   = per lscpu erkennen (kein AVX -> slim, AMD -> apu, Celeron/Pentium mit AVX -> iris, sonst Intel -> iris)
 #   apu    = AMD-Grafik (AMD- oder Intel-CPU ab ~2011 + AMD-GPU) – Direkt-Link v23, SHA-256-Prüfung
@@ -64,7 +64,7 @@ BIOS="${BIOS:-ovmf}"                   # ovmf (UEFI, Standard) oder seabios (Exp
 BOOT_DISK="${BOOT_DISK:-sata}"         # sata (Forum-bewährt) | virtio | scsi – OVMF sieht nicht jeden Controller als Boot-Device
 VGA="${VGA:-std}"                      # Falls schwarz: hinterher "qm set VMID --vga none" + GPU-Passthrough
 GRUB_TWEAK="${GRUB_TWEAK:-1}"          # 1 = i915.modeset=1 -> "i915.modeset=0 nomodeset" in ESP/grub.cfg (QEMU hat keine Intel-GPU; dm-verity bleibt unangetastet). 0 = ESP unverändert lassen.
-SERIAL_CONSOLE="${SERIAL_CONSOLE:-1}"  # 1 = Kernel-Log DOPPELT (console=tty0 + ttyS0 in grub.cfg/syslinux + qm serial0) + Boot-Watch – Standard AN, damit ein Hänger nicht blind bleibt. 0 = aus.
+SERIAL_CONSOLE="${SERIAL_CONSOLE:-1}"  # 1 = Kernel-Log DOPPELT (console=tty0 + ttyS0 in grub.cfg/syslinux + qm serial0) + Boot-Watch – Standard AN, damit ein Hänger nicht blind bleibt. 0 = aus. Hinweis: slim-Kernel bleibt seriell stumm (keine eingebaute 8250-Konsole).
 HEADLESS="${HEADLESS:-0}"              # 1 = Server-Modus ohne Desktop: VGA=none + SERIAL_CONSOLE=1 (Zugriff per "qm terminal VMID" bzw. SSH). Kein noVNC-Bild!
 START="${START:-1}"                    # 1 = VM nach Erstellung starten, 0 = nur anlegen
 DRY_RUN="${DRY_RUN:-0}"                # 1 = nur Befehle zeigen
@@ -454,22 +454,30 @@ serial_verdict() { # $1=VMID  $2=Volid der Bootdisk  $3=Boot-Device (sata0|virti
   local vmid="$1" volid="${2:-<volid>}" bootdev="${3:-sata0}" alt_dev="virtio0"
   [ "$bootdev" = "virtio0" ] && alt_dev="scsi0"
   [ "$bootdev" = "scsi0" ] && alt_dev="virtio0"
+  local esc clean klog
+  esc="$(printf '\033')"
+  # ANSI-Sequenzen entfernen und OVMF-Firmware-Zeilen von echtem Kernel-Log trennen:
+  # OVMF schreibt BdsDxe/Startup-Prompt auf denselben seriellen Port – das ist kein Kernel.
+  clean="$(printf '%s\n' "${BOOT_LOG:-}" | sed -e "s/${esc}\[[0-9;?]*[A-Za-z]//g" -e 's/\r//g' | tr -d '\000' || true)"
+  klog="$(printf '%s\n' "$clean" | grep -avE 'BdsDxe|OVMF|EDK II|UEFI|Shell\.efi|Press ESC|Bds' || true)"
   echo ""
   echo "  ── Kernel-Log-Analyse (seriell) ──"
-  if [ -z "${BOOT_LOG:-}" ]; then
-    warn "Keine serielle Ausgabe im Zeitfenster – Kernel erreicht die Konsole nicht (früher Boot-Hänger)"
-    echo "     oder console=ttyS0 fehlt in grub.cfg (--doctor prüft das)."
-    echo "     Hinweis: Läuft die VM schon länger, kann seriell still sein (Kernel meldet nur beim Boot)."
-    echo "     Dann VM neu starten und Capture wiederholen, bevor Schlüsse gezogen werden."
-    echo "     Falls mit der slim-Variante installiert: slim hängt auf manchen Hosts schon im Bootloader"
-    echo "     (vor jeder Kernel-Zeile) – Neuinstallation mit VARIANT=iris testen (auch für Celeron-Hosts)."
-    echo "     Nächster Versuch – Bootdisk auf anderen Controller legen (aktuell: $bootdev):"
+  if [ -z "${clean//[[:space:]]/}" ] || [ -z "${klog//[[:space:]]/}" ]; then
+    warn "Serielle Konsole liefert nur OVMF-Firmware-Zeilen oder bleibt stumm – kein Kernel-Log."
+    echo "     Stumm heißt bei FydeOS-v23-PC-Images NICHT automatisch Boot-Hänger: besonders der"
+    echo "     slim-Kernel hat keine eingebaute 8250-Serienkonsole/earlycon – der Socket bleibt leer,"
+    echo "     die VM kann trotzdem bis zum Desktop booten."
+    echo "     Besser prüfen: Disk-Aktivität (STATE-Beschreibung), ARP/DHCP (qm config $vmid | grep net0;"
+    echo "     ip neigh), noVNC (bei iris/apu Kernel-Log; ohne GPU-Passthrough nur OVMF-Splash) und:"
+    echo "       bash fygoos.sh --doctor --vmid $vmid --fix"
+    echo "     Echter früher Hänger (iris/apu: gar kein Log trotz console=ttyS0+earlycon in grub.cfg) –"
+    echo "     dann Bootdisk auf den anderen Controller legen (aktuell: $bootdev):"
     echo "       qm shutdown $vmid && qm wait $vmid --timeout 30"
     echo "       qm set $vmid --delete $bootdev"
     echo "       qm set $vmid --${alt_dev} $volid && qm set $vmid --boot order=${alt_dev} && qm start $vmid"
-  elif printf '%s' "$BOOT_LOG" | grep -q 'Waiting for root device'; then
+  elif printf '%s' "$klog" | grep -q 'Waiting for root device'; then
     warn "Kernel hängt: 'Waiting for root device'."
-    if printf '%s' "$BOOT_LOG" | grep -qE '\[(sd|vd|nvme)[a-z0-9]+\]'; then
+    if printf '%s' "$klog" | grep -qE '\[(sd|vd|nvme)[a-z0-9]+\]'; then
       echo "     Platte wurde als Block-Device erkannt, aber root=PARTUUID passt nicht -> Image/Partition verdächtig."
       echo "     Forum-bewährter Ausweg: v18-.img.xz von https://fydeos.io/download/ laden, nach /var/tmp kopieren,"
       echo "     neu installieren mit IMAGE_URL=file:///var/tmp/<datei>.img.xz VARIANT=iris"
@@ -479,18 +487,18 @@ serial_verdict() { # $1=VMID  $2=Volid der Bootdisk  $3=Boot-Device (sata0|virti
       echo "       qm set $vmid --delete $bootdev"
       echo "       qm set $vmid --${alt_dev} $volid && qm set $vmid --boot order=${alt_dev} && qm start $vmid"
     fi
-  elif printf '%s' "$BOOT_LOG" | grep -qiE 'Kernel panic|not syncing'; then
+  elif printf '%s' "$klog" | grep -qiE 'Kernel panic|not syncing'; then
     warn "Kernel panic – die letzten Zeilen nennen die Ursache:"
-    printf '%s\n' "$BOOT_LOG" | tail -15 | sed 's/^/     /'
-    if printf '%s' "$BOOT_LOG" | grep -qiE 'invalid opcode|illegal instruction'; then
+    printf '%s\n' "$klog" | tail -15 | sed 's/^/     /'
+    if printf '%s' "$klog" | grep -qiE 'invalid opcode|illegal instruction'; then
       echo "     CPU-Befehlssatz passt nicht zum Image (typisch: AVX fehlt, z. B. Celeron J4105 mit iris-Image)."
       echo "     Fix: Neuinstallation mit VARIANT=slim (auto wählt slim bei CPUs ohne AVX)."
     fi
-  elif printf '%s' "$BOOT_LOG" | grep -qiE 'Welcome to|login|fydeos|chrome|startup'; then
-    ok "Boot sieht lebendig aus – erster Boot dauert Minuten, im noVNC abwarten."
+  elif printf '%s' "$klog" | grep -qiE 'Welcome to|login|fydeos|chrome|startup'; then
+    ok "Boot sieht lebendig aus – erster Boot dauert Minuten (noVNC nur mit GPU-Passthrough sinnvoll)."
   else
     log "Muster nicht eindeutig – letzte 15 Zeilen (Voll-Log: $LOG):"
-    printf '%s\n' "$BOOT_LOG" | tail -15 | sed 's/^/     /'
+    printf '%s\n' "$klog" | tail -15 | sed 's/^/     /'
   fi
 }
 
@@ -585,22 +593,22 @@ doctor() {
               fi
               if grep -q 'console=ttyS0' "$grubcfg" 2>/dev/null; then
                 if grep -q 'console=tty0' "$grubcfg" 2>/dev/null; then
-                  ok "grub.cfg: Kernel-Log auf noVNC UND seriell (tty0+ttyS0)."
+                  ok "grub.cfg: Kernel-Log auf tty0 UND seriell (tty0+ttyS0)."
                 else
-                  warn "grub.cfg: nur console=ttyS0 -> noVNC bleibt SCHWARZ (wirkt wie Hänger, ist aber nur Ausgabe-Umleitung)."
+                  warn "grub.cfg: nur console=ttyS0 -> tty0-Ausgabe fehlt (Kernel-Log erscheint dann nur seriell, nicht auf der Grafik-Konsole)."
                   if [ "$FIX" = "1" ]; then
                     if sed -i 's/console=ttyS0/console=tty0 console=ttyS0/' "$grubcfg" 2>>"$LOG"; then
-                      ok "FIX: console=tty0 ergänzt – Kernel-Log jetzt auch im noVNC sichtbar."; fixes=$((fixes+1))
+                      ok "FIX: console=tty0 ergänzt – Kernel-Log jetzt auch auf tty0."; fixes=$((fixes+1))
                     else
                       warn "FIX console=tty0 fehlgeschlagen."
                     fi
                   fi
                 fi
               else
-                warn "grub.cfg: kein console=ttyS0 – Kernel-Log nur im noVNC sichtbar."
+                warn "grub.cfg: kein console=ttyS0 – Kernel-Log nur auf tty0 (bzw. gar nicht ohne DRM-Treiber)."
                 if [ "$FIX" = "1" ]; then
                   if patch_grub_console "$grubcfg"; then
-                    ok "FIX: console=tty0+ttyS0 ergänzt (Log im noVNC UND per qm terminal, verifiziert)."; fixes=$((fixes+1))
+                    ok "FIX: console=tty0+ttyS0 ergänzt (Log auf tty0 UND per qm terminal, verifiziert)."; fixes=$((fixes+1))
                   else
                     warn "FIX console NICHT wirksam – keine root=/linux-Zeile in der grub.cfg getroffen. Datei manuell prüfen."
                   fi
@@ -846,7 +854,7 @@ if [ "${YES:-0}" != "1" ] && [ -t 0 ]; then
   ask BRIDGE "Bridge" "$BRIDGE"
   _d="$VARIANT"; ask VARIANT "Variante (auto|apu|iris|slim|legacy)" "$VARIANT"
   case "$VARIANT" in auto|apu|iris|slim|legacy) ;; *) warn "Unbekannt – nehme $_d."; VARIANT="$_d";; esac
-  _d="$NIC"; ask NIC "NIC (virtio|e1000)" "$NIC"
+  _d="$NIC"; ask NIC "NIC (e1000|virtio)" "$NIC"
   case "$NIC" in virtio|e1000) ;; *) warn "Unbekannt – nehme $_d."; NIC="$_d";; esac
   _d="$BOOT_DISK"; ask BOOT_DISK "Boot-Disk (sata|virtio|scsi)" "$BOOT_DISK"
   case "$BOOT_DISK" in sata|virtio|scsi) ;; *) warn "Unbekannt – nehme $_d."; BOOT_DISK="$_d";; esac
@@ -887,7 +895,7 @@ case "$VGA" in
 esac
 [ "$RAM" -ge 8192 ] 2>/dev/null || warn "RAM=$RAM MB – Forum: 2 GB = Reboot-Loop, 4096 teils Hänger, nimm >= 8192 (Default)."
 [ "$NIC" = "virtio" ] || [ "$NIC" = "e1000" ] || { echo "[XX] NIC muss 'virtio' oder 'e1000' sein (gewählt: $NIC)." >&2; exit 1; }
-[ "$NIC" = "virtio" ] || warn "NIC=$NIC – e1000 nur als Fallback falls virtio kein Netz bekommt (langsamer)."
+[ "$NIC" = "e1000" ] || warn "NIC=$NIC – die FydeOS-v23-PC-Images bringen keinen virtio_net-Treiber mit; e1000 ist Default und wird erkannt."
 [ "$CORES" -ge 2 ] 2>/dev/null || warn "CORES=$CORES – nimm >= 2 (Default 4, Typ host)."
 [ "$DISK" -ge 20 ] 2>/dev/null || warn "DISK=$DISK GB – Image ist ~7 GB entpackt, nimm >= 20 (Default 32)."
 [ "$CPU_TYPE" = "host" ] || warn "CPU_TYPE=$CPU_TYPE – Forum empfiehlt 'host' gegen Boot-Hänger."
@@ -1201,7 +1209,7 @@ elif [ -n "${XZ_FILE:-}" ]; then
     fi
     log "Image-Typ: $(file -b "$RAW_FILE" 2>/dev/null || echo unbekannt)"
   fi
-else
+elif [ "$ZIP_RESUMED" = "0" ]; then
   # Direktes .img/.raw/.bin ohne Archiv: RAW_FILE zeigt bereits auf TMPDIR_WORK/<name> –
   # falls die Datei noch fehlt, laden (z. B. eigene --image-url auf ein unkomprimiertes Image).
   if [ "$DRY_RUN" = "1" ]; then
@@ -1251,7 +1259,7 @@ if [ "${SERIAL_CONSOLE:-0}" = "1" ]; then
   if [ "$DRY_RUN" = "1" ]; then
     echo "[DRY] qm set $VMID --serial0 socket  (Kernel-Log lesen: qm terminal $VMID)"
   else
-    run qm set "$VMID" --serial0 socket 2>&1 | tee -a "$LOG" || warn "serial0 setzen fehlgeschlagen – Kernel-Log nur per noVNC lesbar."
+    run qm set "$VMID" --serial0 socket 2>&1 | tee -a "$LOG" || warn "serial0 setzen fehlgeschlagen – Kernel-Log nur auf tty0 (ggf. ohne DRM-Treiber nicht sichtbar)."
   fi
 fi
 
@@ -1370,13 +1378,14 @@ else
               ok "Serial-Tweak: $NSER cfg-Datei(en) mit console=ttyS0+earlycon (Kernel-Log per 'qm terminal $VMID' lesbar)."
               # OVMF/GRUB-Pfad: der Kernel läuft über grub.cfg (nicht syslinux) – dort ebenfalls
               # console ergänzen, sonst bleibt 'qm terminal' auf dem Default-Pfad stumm.
-              # Bewusst DOPPELT: tty0 (noVNC) + ttyS0 (qm terminal) – nur ttyS0 allein
-              # würde noVNC schwarz lassen und wirkt wie ein Hänger.
+              # Bewusst DOPPELT: tty0 + ttyS0 – tty0 ist die Grafik-Konsole (mit echtem GPU-Passthrough),
+              # ttyS0 die serielle (iris/apu). Bei slim bleibt die serielle Konsole stumm.
+              # Nur ttyS0 allein würde die Grafik-Konsole dunkel lassen.
               if [ -n "${GRUBCFG:-}" ] && [ -f "$GRUBCFG" ] && ! grep -q "console=ttyS0" "$GRUBCFG" 2>/dev/null; then
                 if patch_grub_console "$GRUBCFG"; then
-                  ok "grub.cfg: console=tty0+ttyS0 ergänzt (Kernel-Log im noVNC UND per 'qm terminal $VMID', verifiziert)."
+                  ok "grub.cfg: console=tty0+ttyS0 ergänzt (Log auf tty0 UND per 'qm terminal $VMID', verifiziert)."
                 else
-                  warn "grub.cfg Serial-Patch NICHT wirksam – keine root=/linux-Zeile getroffen. Kernel-Log nur im noVNC sichtbar."
+                  warn "grub.cfg Serial-Patch NICHT wirksam – keine root=/linux-Zeile getroffen. Kernel-Log nur auf tty0 (ohne DRM-Treiber ggf. gar nicht)."
                 fi
               fi
               # earlycon: der FydeOS-Kernel hat keine 8250-Konsole – ohne earlycon bleibt der Serial-Socket stumm.
@@ -1440,7 +1449,7 @@ if [ "$START" = "1" ]; then
       ok "VM läuft (qm status = running)."
       # Boot-Watch jetzt auswerten (Capture läuft seit dem Start, sammelt weiter)
       if [ -n "${CAPTURE_PID:-}" ]; then
-        log "Boot-Watch: werte das Kernel-Log-Capture seit dem Start aus (60 s Fenster, noVNC zeigt parallel) ..."
+        log "Boot-Watch: werte das Kernel-Log-Capture seit dem Start aus (60 s Fenster; bei iris/apu Kernel-Log, bei slim meist stumm) ..."
         capture_collect wait
         serial_verdict "$VMID" "${UNUSED:-}" "${BOOT_DEV:-sata0}"
       fi
@@ -1505,12 +1514,13 @@ else
 fi
 echo "  VM       : $VMID ($NAME) – $CORES vCPU ($CPU_TYPE) / $RAM MB / ${DISK}G"
 echo "  Storage  : $STORAGE ($BOOT_DEV, Boot order=$BOOT_DEV, BIOS=$BIOS, onboot: $ONBOOT_STATUS)"
-echo "  IP       : ${VM_IP:-<noch keine – Konsole: Proxmox-WebUI -> VM $VMID -> noVNC>}"
-echo "  Zugriff  : KEINE Web-UI (FygoOS ist ein Desktop-OS!) – Zugriff über noVNC-Konsole"
-echo "             Proxmox-WebUI -> VM $VMID -> Konsole. Erster Boot dauert Minuten."
+  echo "  IP       : ${VM_IP:-<noch keine – ARP/DHCP prüfen (qm config $VMID | grep net0; ip neigh)>}"
+echo "  Zugriff  : KEINE Web-UI (FygoOS ist ein Desktop-OS!). noVNC zeigt ohne GPU-Passthrough"
+echo "             meist nur OVMF-Logo/Spinner (v23-PC-Images haben keinen DRM-Treiber für QEMU-VGA)."
+echo "             Desktop nur mit echter GPU: --vga none + --hostpci0 <PCI>,pcie=1 (z. B. RX550)."
 if [ "${HEADLESS:-0}" = "1" ]; then
 echo "  Headless : VGA=none (noVNC bleibt SCHWARZ, normal!) – Zugriff per: qm terminal $VMID"
-echo "             SSH sobald Netz + sshd oben sind: ssh <user>@<IP aus ARP-Zeile oben>"
+echo "             SSH sobald Netz + sshd oben sind: ssh <user>@<IP aus der ARP-Zeile oben>"
 fi
 echo "  Starten  : qm start $VMID     Stoppen: qm stop $VMID     Konfig: qm config $VMID"
 echo "  GRUB-Tweak: $TWEAK_STATUS"
@@ -1524,13 +1534,16 @@ if [ "$DRY_RUN" = "1" ]; then
 else
   echo ""
   echo "  ── WAS NUN? (erster Boot) ──"
-  echo "  1) Konsole öffnen: Proxmox-WebUI -> VM $VMID -> Konsole (noVNC). Erster Boot dauert Minuten – warten."
+  echo "  1) Konsole: Proxmox-WebUI -> VM $VMID -> Konsole (noVNC). Erster Boot dauert Minuten."
+  echo "     Hinweis: Die v23-PC-Images haben keinen DRM/fb-Treiber für QEMU-VGA (nur i915/nouveau/udl) –"
+  echo "     noVNC bleibt ohne GPU-Passthrough oft beim OVMF-Splash/Spinner, die VM bootet trotzdem."
+  echo "     Für den Desktop: echte GPU per Passthrough (qm set $VMID --vga none --hostpci0 <PCI>,pcie=1)."
   echo "  2) Komplett-Diagnose der fertigen VM in EINEM Befehl (prüft RAM/efidisk/serial0/ESP, liest"
   echo "     das Kernel-Log und nennt den passenden Fix, falls was hakt):"
   echo "       bash fygoos.sh --doctor --vmid $VMID --fix"
   echo "  3) Kernel-Log live: qm terminal $VMID   (beenden: Strg+O)"
   echo "  4) 'Waiting for root device' im Log? Doctor gibt den Controller-Wechsel-Befehl fertig aus."
-  echo "  5) Kein Netz trotz Desktop: qm set $VMID --delete net0 && qm set $VMID --net0 e1000,bridge=$BRIDGE && qm start $VMID"
+  echo "  5) Kein Netz: e1000 ist Default (PC-Images haben keinen virtio_net-Treiber). Prüfen: ip neigh / ifconfig im Gast."
   echo "  6) Falsche Variante? VARIANT=apu|iris|slim erzwingen und neu installieren (Core 3.-5. Gen: --variant legacy)."
   echo "  7) Weiter schwarz: echte GPU per Passthrough (lspci | grep -i vga -> qm set $VMID --hostpci0 <PCI>,pcie=1)"
   echo "     + qm set $VMID --vga none (im Forum: RX550 erfolgreich)"

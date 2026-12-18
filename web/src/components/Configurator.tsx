@@ -106,11 +106,11 @@ export function Configurator({ cfg, onChange }: Props) {
         </div>
         <Segmented<Nic>
           label="NIC"
-          hint="e1000 nur als Fallback"
+          hint="e1000 ist Standard – die PC-Images haben keinen virtio_net-Treiber"
           value={cfg.nic}
           options={[
-            { value: 'virtio', label: 'virtio (Standard)' },
-            { value: 'e1000', label: 'e1000 (Fallback)' },
+            { value: 'e1000', label: 'e1000 (Standard)' },
+            { value: 'virtio', label: 'virtio (experimentell)' },
           ]}
           onChange={(nic) => onChange({ nic })}
         />

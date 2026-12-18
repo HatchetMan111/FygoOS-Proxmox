@@ -41,26 +41,35 @@ export function Troubleshooting() {
         </p>
       </Item>
 
-      <Item summary="Schwarzer Bildschirm / Boot hängt beim Grafik-Init">
+      <Item summary="Schwarzer Bildschirm / kein Desktop im noVNC">
         <p>
-          FydeOS supportet offiziell nur VMware; unter KVM bleibt der Boot teils beim Grafik-Init stehen
-          (2 GB → Reboot-Loop, viel RAM → teils Stillstand). Bewährt:
+          <strong>ohne GPU-Passthrough gibt es kein FydeOS-Bild im noVNC:</strong> Die v23-PC-Images bringen
+          keinen DRM-Treiber für QEMU-VGA mit (nur i915, nouveau, udl) – im noVNC bleibt es beim
+          OVMF-Logo/Spinner, obwohl die VM bootet. Für einen Desktop braucht es eine physische GPU:
         </p>
         <Cmd>{`qm set 100 --cpu host      # falls nicht schon host
 qm set 100 --memory 8192   # mehr RAM
 qm set 100 --vga none      # internes VGA aus + echte GPU per PCI-Passthrough
 lspci | grep -i vga        # PCI-Adresse suchen
 qm set 100 --hostpci0 <PCI>,pcie=1   # Forum: RX550 funktioniert`}</Cmd>
-        <p>Ohne GPU-Passthrough kann der Installer das nicht lösen – FygoOS ist ein Desktop-OS.</p>
+        <p>
+          Ohne GPU-Passthrough bleibt die VM headless nutzbar (ARP/DHCP prüfen, SSH sobald sshd läuft). Außerdem
+          gilt: <code>auto</code> wählt bei CPUs ohne AVX (z. B. Celeron J4105) automatisch <code>slim</code>, sonst
+          panickt <code>iris</code> mit <code>invalid opcode</code>.
+        </p>
       </Item>
 
       <Item summary="VM hat kein Netz">
-        <p>VirtIO wird meist erkannt. Falls nicht: auf e1000 wechseln und neu starten.</p>
+        <p>
+          <code>e1000</code> ist der Default, denn die v23-PC-Images haben keinen <code>virtio_net</code>-Treiber.
+          Läuft die VM mit <code>virtio</code>, auf <code>e1000</code> wechseln und neu starten:
+        </p>
         <Cmd>{`qm set 100 --delete net0
 qm set 100 --net0 e1000,bridge=vmbr0
 qm start 100`}</Cmd>
         <p>
-          In FygoOS: <kbd>Strg</kbd>+<kbd>Alt</kbd>+<kbd>F2</kbd> → Shell → <code>ifconfig eth0</code>.
+          IP per <code>ip neigh</code> auf dem Host prüfen. In FygoOS (mit GPU-Passthrough):
+          <kbd>Strg</kbd>+<kbd>Alt</kbd>+<kbd>F2</kbd> → Shell → <code>ifconfig eth0</code>.
         </p>
       </Item>
 
@@ -79,9 +88,11 @@ qm start 100`}</Cmd>
         <p>
           Mit Serial-Console hängt der Installer{' '}
           <code>console=tty0 console=ttyS0,115200n8 earlycon=uart,io,0x3f8,115200n8</code> an die Kernel-Zeilen in{' '}
-          <code>grub.cfg</code> und an alle syslinux-Appends (idempotent) – das Log erscheint dadurch im noVNC{' '}
-          <strong>und</strong> per <code>qm terminal</code> (<code>earlycon</code> ist nötig, der FydeOS-Kernel hat
-          keine 8250-Serienkonsole):
+          <code>grub.cfg</code> und an alle syslinux-Appends (idempotent) – das Log erscheint dadurch per{' '}
+          <code>qm terminal</code> (<code>earlycon</code> ist nötig, der FydeOS-Kernel hat keine
+          8250-Serienkonsole eingebaut). <strong>Achtung slim:</strong> Der slim-Kernel bleibt auch mit{' '}
+          <code>earlycon</code> seriell stumm – das ist kein Hänger. OVMF-Firmware-Zeilen (<code>BdsDxe</code>) werden
+          vom Boot-Watch gefiltert:
         </p>
         <Cmd>{`bash fygoos.sh --serial-console
 qm terminal 100     # Kernel-Log live (beenden: Strg+O)

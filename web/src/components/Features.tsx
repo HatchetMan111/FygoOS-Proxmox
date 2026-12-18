@@ -17,7 +17,7 @@ const FEATURES = [
   },
   {
     title: 'Serial-Console-Debug',
-    text: 'console=tty0 + ttyS0 + earlycon in grub.cfg und syslinux (idempotent) + serial0 – Kernel-Log parallel im noVNC und per qm terminal. Ein Boot-Watch liest nach dem Start 65 s über den QEMU-Socket .serial0 mit und wertet aus (inkl. AVX-/invalid-opcode-Hinweis).',
+    text: 'console=tty0 + ttyS0 + earlycon in grub.cfg und syslinux (idempotent) + serial0 – Kernel-Log per qm terminal (iris/apu) und OVMF-Firmware-Zeilen werden gefiltert. Ein Boot-Watch liest nach dem Start 65 s über den QEMU-Socket .serial0 mit und wertet aus (inkl. AVX-/invalid-opcode-Hinweis; slim bleibt seriell stumm und wird nicht als Hänger fehlgedeutet).',
   },
   {
     title: 'Doctor statt Neuinstallation',

@@ -49,7 +49,7 @@ FORCE=1 bash fygoos.sh     # Platzprüfung der Storage überspringen (nur mit Gr
 | Image | FydeOS-for-PC **v23** per `VARIANT`: `auto` (Default, `lscpu`: **kein AVX→`slim`**, AMD→`apu`, Celeron/Pentium mit AVX→`iris`, sonst Intel→`iris`), dazu SHA-256-Prüfung nach Download **und** bei bereits vorhandenem ZIP-Cache. `slim` ist Pflicht bei CPUs ohne AVX-Flag (z. B. Celeron J4105/N4100): `iris`/`apu` panicken dort in `init` mit `invalid opcode` (`libselinux`/AVX). `legacy` nur mit eigener `--image-url` (`.bin.zip` manuell laden, per `scp` nach `/var/tmp`, dann `IMAGE_URL=file:///var/tmp/<datei>.bin.zip`) – eigene URL schlägt die Variante immer |
 | Image-Format | v23 `.bin.zip` (per `unzip`, inkl. SHA-256-Prüfung); eigene `.img.xz`-URL entpackt per `xz -d` – **kein** `.ova` (nur VMware, bootet unter KVM meist nicht) |
 | Standard-Ressourcen | 4 vCPU (Typ `host`) / 8192 MB RAM / 32 GB Disk (RAM bewusst hoch: 2 GB = Reboot-Loop, 4096 teils Hänger) |
-| NIC | `virtio` (Default), Fallback `--nic e1000` falls die VM kein Netz bekommt |
+| NIC | `e1000` (Default – die v23-PC-Images bringen keinen `virtio_net`-Treiber mit); `--nic virtio` ist experimentell und wird meist nicht erkannt |
 | VMID | immer die **nächste freie ID** (`pvesh get /cluster/nextid`), außer `--vmid` gesetzt |
 | Storage | Auto-Auswahl: erstes aktives Storage mit `images`-Content und genug Platz (`local-lvm` → `local-zfs` → `local` → weitere); bei Platzmangel automatischer Ausweich auf das nächste passende Storage, sonst Abbruch mit Kandidatenliste; `--storage <name>` erzwingt eine Storage, `FORCE=1` überspringt die Platzprüfung |
 | BIOS / Disk | UEFI (`ovmf` + efidisk **ohne** Secure-Boot-Keys: `pre-enrolled-keys=0`, FydeOS-GRUB ist unsigniert), Bootdisk `sata0`, `onboot: 1` (reboot-sicher) |
@@ -59,9 +59,9 @@ Das Skript (`set -euo pipefail`, `trap ERR` mit Befehl+Zeile+Exit-Code) installi
 2. löst die Variante auf (`auto` per `lscpu`: kein AVX→`slim`, AMD→`apu`, Celeron/Pentium (AVX)→`iris`, sonst Intel→`iris`; eigene `--image-url` gewinnt immer) und prüft die URL per Preflight **vor** `qm create` (`file://`-Pfade werden im Dateisystem geprüft),
 3. **lädt und entpackt das Image vor der VM-Erstellung** (`.bin.zip` per `unzip` mit SHA-256-Hartprüfung – auch für den ZIP-Cache –, `.img.xz` per `xz -d` mit `xz -t`, unkomprimierte `.img/.raw/.bin` direkt). Ein abgebrochenes Entpacken wird erkannt: Die entpackte Datei muss exakt der Eintragsgröße im Archiv entsprechen, sonst wird sie gelöscht und neu entpackt (kein Import eines angeschnittenen Images); vorher prüft das Script den freien Platz in `/var/tmp` – ein kaputter Download hinterlässt keine VM-Leiche. Nach verifiziertem Entpacken wird das ZIP gelöscht und die Größe in `<image>.size` gemerkt: Der Platz wird für den Disk-Import frei, und ein erneuter Lauf erkennt das entpackte Image ohne ZIP wieder (kein Re-Download),
 4. **Platzprüfung der Ziel-Storage** gegen die echte Image-Größe (+5 % Puffer, `FORCE=1` überspringt): reicht der Platz nicht, weicht die Auto-Auswahl auf das nächste aktive Storage mit `images`-Content und genug Platz aus; sonst Abbruch mit Kandidatenliste, bevor eine VM entsteht oder ein Thin-Pool vollläuft. **Sonderfall Dir-Storage auf demselben Dateisystem** (z. B. `local`, `/var/lib/vz` und `/var/tmp` auf demselben Root): Das entpackte Image wird per `mv` direkt als VM-Volume übernommen (`kein qm disk import`, keine zweite 7-GB-Kopie); dafür reichen 512 MB Puffer. Bei knappem Platz macht der Installer vorher Nullblöcke im Raw-Image per `fallocate -d` zu Löchern (Inhalt identisch, spart ~2 GB),
-5. erstellt die VM (`ostype l26`, `cpu host`, UEFI+efidisk ohne Secure-Boot-Keys, Netz je nach `--nic`, `vga std`, Guest-Agent aus, `onboot: 1`) und importiert die Disk per `qm disk import` als Bootdisk (Default `sata0`, Boot-Order gesetzt, auf Zielgröße erweitert),
+5. erstellt die VM (`ostype l26`, `cpu host`, UEFI+efidisk ohne Secure-Boot-Keys, Netz `e1000` als Default, `vga std`, Guest-Agent aus, `onboot: 1`) und importiert die Disk per `qm disk import` als Bootdisk (Default `sata0`, Boot-Order gesetzt, auf Zielgröße erweitert) – bei Dir-Storage auf demselben Dateisystem per `mv` statt Zweit-Copy (siehe 4.),
 6. **GRUB-/syslinux-Tweak** (Default an, `--no-grub-tweak` zum Abschalten): mappt die ESP per `kpartx` **gerätespezifisch** (kein globales `blkid`-Greppen – keine fremde EFI-Partition wird getroffen), sichert `grub.cfg` + `syslinux/*.cfg` als `*.orig` (ohne Überschreiben) und ersetzt `i915.modeset=1` durch `i915.modeset=0 nomodeset` (QEMU hat keine Intel-GPU; dm-verity bleibt unangetastet – der syslinux-Teil ist der SeaBIOS-Bootpfad) – best-effort, bricht die Installation bei Fehlern nicht ab; der tatsächliche Patch-Status steht in der Schlussbilanz,
-7. verifiziert `qm config` (Bootdisk vorhanden; `onboot` wird bei Fehlen nachgesetzt statt nur behauptet) und `qm status` (running), liest mit dem **Boot-Watch** ab dem Start 65 s Kernel-Log seriell ein und wertet es aus (Standard an; mit `SERIAL_CONSOLE=0` aus) und sucht bis 90 s per ARP die DHCP-IP – bekannte Fehlermuster bekommen die Fix-Befehle direkt ins Terminal gedruckt.
+7. verifiziert `qm config` (Bootdisk vorhanden; `onboot` wird bei Fehlen nachgesetzt statt nur behauptet) und `qm status` (running), liest mit dem **Boot-Watch** ab dem Start 65 s Kernel-Log seriell ein und wertet es aus (Standard an; mit `SERIAL_CONSOLE=0` aus; der slim-Kernel bleibt seriell stumm – siehe unten) und sucht bis 90 s per ARP die DHCP-IP – bekannte Fehlermuster bekommen die Fix-Befehle direkt ins Terminal gedruckt.
 
 ## Kernel hängt? Serial-Console-Debug
 
@@ -72,7 +72,7 @@ qm terminal <VMID>                # Kernel-Log live (Beenden: Ctrl+O)
 timeout 60 socat -u UNIX-CONNECT:/var/run/qemu-server/<VMID>.serial0 -
 ```
 
-Das hängt `console=tty0 console=ttyS0,115200n8 earlycon=uart,io,0x3f8,115200n8` an alle syslinux-`append`-Zeilen **und** die Kernel-Zeilen in `grub.cfg` (idempotent: kein Doppel-Eintrag) und legt `serial0` an – das Kernel-Log erscheint dadurch **parallel im noVNC und per `qm terminal`**. `earlycon` ist nötig: der FydeOS-Kernel hat keine 8250-Serienkonsole, ohne `earlycon` bleibt der Serial-Socket stumm. Direkt nach dem Start liest ein **Boot-Watch** 65 s Kernel-Log (Socket `<VMID>.serial0`, unidirektional via `socat -u`) und wertet es aus: bei `Waiting for root device`, `Kernel panic` (inkl. `invalid opcode`/AVX-Hinweis auf `slim`), `No bootable device` oder stummer Konsole stehen die passenden Fix-Befehle sofort im Terminal.
+Das hängt `console=tty0 console=ttyS0,115200n8 earlycon=uart,io,0x3f8,115200n8` an alle syslinux-`append`-Zeilen **und** die Kernel-Zeilen in `grub.cfg` (idempotent: kein Doppel-Eintrag) und legt `serial0` an. Wo der Kernel earlycon unterstützt (iris/apu), erscheint das Kernel-Log **per `qm terminal`** (und auf tty0); `earlycon` ist nötig, weil der FydeOS-Kernel keine 8250-Serienkonsole eingebaut hat. **Achtung slim:** Der slim-Kernel liefert auch mit `earlycon` kein serielles Kernel-Log – der Socket bleibt leer (bzw. es kommen nur OVMF-Firmware-Zeilen wie `BdsDxe`); das ist **kein** Boot-Hänger. Der Boot-Watch filtert OVMF-Zeilen heraus und meldet bei stummer Konsole ausdrücklich, dass slim trotzdem booten kann. Direkt nach dem Start liest der Boot-Watch 65 s Kernel-Log (Socket `<VMID>.serial0`, unidirektional via `socat -u`) und wertet es aus: bei `Waiting for root device`, `Kernel panic` (inkl. `invalid opcode`/AVX-Hinweis auf `slim`), `No bootable device` oder stummer Konsole stehen die passenden Fix-Befehle sofort im Terminal.
 
 ## Storage voll? Platzprüfung, Auto-Ausweich und Aufräumen
 
@@ -105,13 +105,13 @@ Der Doctor prüft `memory` (Fix: 8192), `efidisk0`-Secure-Boot-Keys, `serial0`, 
 bash fygoos.sh --headless   # oder HEADLESS=1 ... (auch in den Prompts als Frage)
 ```
 
-Setzt `VGA=none` + `SERIAL_CONSOLE=1` (die serielle Konsole und der Boot-Watch laufen dadurch automatisch mit): kein noVNC-Bild (bleibt schwarz — normal!), Zugriff per `qm terminal <VMID>`, SSH sobald Netz oben und `sshd` läuft. Hinweis: FygoOS kennt offiziell keinen Server-Modus — das ist Desktop-OS ohne Grafikkarte. Ob `sshd` läuft und welche Zugangsdaten gelten, zeigt der erste Boot per `qm terminal`. Fährt die VM nicht hoch: `bash fygoos.sh --doctor --vmid <ID> --fix`.
+Setzt `VGA=none` + `SERIAL_CONSOLE=1` (die serielle Konsole und der Boot-Watch laufen dadurch automatisch mit): kein noVNC-Bild (bleibt schwarz — normal!), Zugriff per `qm terminal <VMID>`, SSH sobald Netz oben und `sshd` läuft. Hinweis: FygoOS kennt offiziell keinen Server-Modus — das ist Desktop-OS ohne Grafikkarte; und der slim-Kernel schreibt nicht auf die serielle Konsole (bei slim also weder noVNC-Bild noch Serial-Log – Fortschritt nur über Disk-/STATE-Aktivität und ARP/DHCP prüfbar). Ob `sshd` läuft und welche Zugangsdaten gelten, zeigt der erste Boot per `qm terminal` (iris/apu) bzw. muss über das Netz geprüft werden. Fährt die VM nicht hoch: `bash fygoos.sh --doctor --vmid <ID> --fix`.
 
 ## Neu installieren / Variante wechseln (ohne Altlasten)
 
 ```bash
 qm stop <ID> && qm destroy <ID> --purge   # alte VM weg (spart Thin-Pool-Platz)
-VARIANT=auto NIC=e1000 VGA=virtio BIOS=seabios bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/FygoOS-Proxmox/main/install/fygoos.sh)"
+VARIANT=auto VGA=std BIOS=ovmf bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/FygoOS-Proxmox/main/install/fygoos.sh)"
 # VARIANT: auto (Default, lscpu: kein AVX→slim, AMD→apu, Celeron/Pentium mit AVX→iris, Intel→iris) | apu | iris | slim | legacy
 #          nur legacy hat keinen Direkt-Link → .bin.zip manuell laden, scp nach /var/tmp,
 #          dann IMAGE_URL=file:///var/tmp/<datei>.bin.zip ...
@@ -129,8 +129,10 @@ Erwartete Schlussausgabe (Beispiel; BRIDGE/BOOT_DISK/BIOS/VGA je nach Optionen):
 ════════════════ FYGOOS VM ERSTELLT ════════════════
   VM       : 100 (fygoos) – 4 vCPU (host) / 8192 MB / 32G
   Storage  : local-lvm (sata0, Boot order=sata0, BIOS=ovmf, onboot: gesetzt (reboot-sicher))
-  IP       : <noch keine – Konsole: Proxmox-WebUI -> VM 100 -> noVNC>   (oder die per ARP gefundene IP)
-  Zugriff  : KEINE Web-UI (FygoOS ist ein Desktop-OS!) – Zugriff über noVNC-Konsole
+  IP       : <noch keine – ARP/DHCP prüfen (qm config 100 | grep net0; ip neigh)>
+  Zugriff  : KEINE Web-UI (FygoOS ist ein Desktop-OS!). noVNC zeigt ohne GPU-Passthrough
+             meist nur OVMF-Logo/Spinner (v23-PC-Images haben keinen DRM-Treiber für QEMU-VGA).
+             Desktop nur mit echter GPU: --vga none + --hostpci0 <PCI>,pcie=1 (z. B. RX550).
   Starten  : qm start 100     Stoppen: qm stop 100     Konfig: qm config 100
   GRUB-Tweak: nomodeset aktiv (Nx gepatcht, .orig-Backup)
   Log      : /tmp/fygoos-install-…log
@@ -143,15 +145,21 @@ Erwartete Schlussausgabe (Beispiel; BRIDGE/BOOT_DISK/BIOS/VGA je nach Optionen):
 
 Mit `--dry-run` lautet die Überschrift stattdessen „FYGOOS VM – DRY-RUN (nichts geändert)" – die Bilanz behauptet dann keine erstellte VM.
 
-## Wichtig: Grafik / Boot hängt (bekannt aus dem Forum)
+## Wichtig: Grafik / noVNC (bekannt aus dem Forum + Live-Test)
 
-FydeOS supportet offiziell nur VMware; unter Proxmox bleibt der Boot oft beim Grafik-Init hängen (2 GB → Reboot-Loop, viel RAM → teils Stillstand). Bewährt:
+**Ohne GPU-Passthrough gibt es kein FydeOS-Bild im noVNC.** Die FydeOS-for-PC-v23-Kernel bringen nur `i915`, `nouveau`, `udl` und `vgem` als DRM-Treiber mit – **keinen** Treiber für QEMU-VGA (`bochs`/`virtio_gpu`/`qxl`/`vmware`/`simpledrm`). Unter KVM mit `vga std|virtio|qxl|vmware|cirrus` bleibt der Framebuffer daher leer: Im noVNC sieht man nur das OVMF-Firmware-Logo/den Spinner, obwohl das OS im Hintergrund bootet (Live-Test: die STATE-Partition wird fortlaufend beschrieben). Auch `nomodeset` hilft dagegen nicht – es verhindert nur einen Grafik-Init-Hänger.
+
+Der Desktop braucht eine **physische GPU per PCI-Passthrough** (im Forum bewährt: RX550):
 
 ```bash
 qm set 100 --cpu host          # falls nicht schon host
 qm set 100 --memory 8192       # mehr RAM
-qm set 100 --vga none          # internes VGA aus + echte GPU per PCI-Passthrough (Forum: RX550 ok)
+qm set 100 --vga none          # internes VGA aus + echte GPU per PCI-Passthrough
+lspci | grep -i vga            # PCI-Adresse suchen
+qm set 100 --hostpci0 <PCI>,pcie=1
 ```
+
+Ohne GPU-Passthrough bleibt die VM headless nutzbar (SSH sobald Netz/sshd oben, ARP/DHCP prüfen); der Installer kann fehlenden GPU-Support nicht wegzaubern. Details zu Varianten und AVX stehen oben in der Tabelle und im Abschnitt „Kernel-Panic“ beim Doctor.
 
 ## Reboot-Test (Reboot-sicher belegen)
 
@@ -174,7 +182,7 @@ qm stop 100 && qm destroy 100 --purge                            # Deinstall
 - Jeder Fehler gibt Befehl + Zeile + Exit-Code aus, Voll-Log unter `/tmp/fygoos-install-*.log`. Wurde die VM schon angelegt, nennt die Fehlermeldung auch den Aufräum- bzw. Doctor-Befehl.
 - `bash fygoos.sh --debug` für `bash -x`-Trace.
 - Bestehende VM klemmt? `bash fygoos.sh --doctor --vmid <ID>` (nur prüfen) bzw. `--fix` (reparieren + Kernel-Log auswerten) — siehe oben.
-- Häufig: falsche Image-Variante (AVX-lose CPUs wie Celeron J4105 brauchen `slim`, sonst `invalid opcode` in `libselinux`/`init`), SeaBIOS statt OVMF, `cpu: kvm64` statt `host`, zu wenig RAM, Bootdisk `virtio0` (FydeOS-Kernel hat keinen eingebauten VirtIO-Block-Treiber – `sata0` verwenden).
+- Häufig: falsche Image-Variante (AVX-lose CPUs wie Celeron J4105 brauchen `slim`, sonst `invalid opcode` in `libselinux`/`init`), SeaBIOS statt OVMF, `cpu: kvm64` statt `host`, zu wenig RAM, Netz mit `virtio` (die PC-Images haben keinen `virtio_net`-Treiber – Default ist deshalb `e1000`), Bootdisk `virtio0` (FydeOS-Kernel hat keinen eingebauten VirtIO-Block-Treiber – `sata0` verwenden), kein Bild im noVNC ohne GPU-Passthrough (siehe oben), stumme serielle Konsole bei `slim` (normal, kein Hänger).
 
 ## Dateien
 

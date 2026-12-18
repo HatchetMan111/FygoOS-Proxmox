@@ -122,17 +122,23 @@ export function computeHints(cfg: FygoConfig): Hint[] {
   if (cfg.bios === 'seabios') {
     add('warn', 'SeaBIOS ist ein Experiment: der GPT-Schutz-MBR enthält meist keinen Bootcode – OVMF bleibt der verlässliche Weg.')
   }
-  if (cfg.nic === 'e1000') {
-    add('info', 'e1000 ist der Fallback, falls virtio kein Netz bekommt (langsamer).')
+  if (cfg.nic === 'virtio') {
+    add('warn', 'virtio: Die FydeOS-v23-PC-Images bringen keinen virtio_net-Treiber mit – e1000 (Standard) verwenden.')
   }
   if (cfg.bootDisk !== 'sata') {
     add('info', 'sata ist der Forum-bewährte Boot-Pfad – OVMF sieht nicht jeden Controller als Boot-Device.')
   }
   if (cfg.vga === 'none' && !cfg.headless) {
     add('info', 'VGA=none: noVNC bleibt schwarz – gedacht für GPU-Passthrough (qm set VMID --hostpci0 <PCI>,pcie=1).')
+  } else if (!cfg.headless) {
+    add(
+      'info',
+      'Ohne GPU-Passthrough bleibt noVNC meist beim OVMF-Logo/Spinner: Die v23-PC-Images haben keinen DRM-Treiber für QEMU-VGA. Desktop nur mit --vga none + --hostpci0 <PCI>,pcie=1.',
+    )
   }
   if (cfg.headless) {
     add('info', 'Headless: noVNC bleibt schwarz (normal!). Zugriff per „qm terminal VMID“ bzw. SSH, sobald sshd läuft.')
+    add('info', 'Hinweis: Der slim-Kernel bleibt auch seriell stumm – Fortschritt dann nur über Disk-/STATE-Aktivität und ARP/DHCP prüfbar.')
     if (cfg.vga !== 'none') {
       add('warn', 'Headless erzwingt VGA=none – die Grafik-Auswahl oben wird ignoriert (kein VGA-Wert im Befehl).')
     }
@@ -143,7 +149,7 @@ export function computeHints(cfg: FygoConfig): Hint[] {
     add('info', 'Dry-Run: es wird nichts geändert, nur die qm-Befehle werden gezeigt.')
   }
   if (cfg.variant === 'auto') {
-    add('info', 'auto erkennt die CPU per lscpu: AMD → apu, Celeron/Pentium → iris (Gen9/UHD 600), sonst Intel → iris.')
+    add('info', 'auto erkennt die CPU per lscpu: kein AVX → slim, AMD → apu, Celeron/Pentium (AVX) → iris, sonst Intel → iris.')
   }
   if (cfg.imageUrl.trim() !== '') {
     add('info', 'Eigene Image-URL schlägt die Variante immer.')
