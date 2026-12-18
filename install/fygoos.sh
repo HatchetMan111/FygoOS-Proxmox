@@ -1256,7 +1256,6 @@ if [ "${SERIAL_CONSOLE:-0}" = "1" ]; then
 fi
 
 # ---------- Disk importieren/übernehmen + als Bootdisk einhängen ----------
-RAW_MOVED=0
 if [ "$DRY_RUN" = "1" ]; then
   log "Importiere Disk nach $STORAGE (qm disk import, dauert) ..."
   echo "[DRY] qm disk import $VMID $RAW_FILE $STORAGE"
@@ -1276,7 +1275,6 @@ else
     run mv "$RAW_FILE" "$TARGET_DISK"
     chmod 640 "$TARGET_DISK" 2>/dev/null || true
     UNUSED="$STORAGE:$VMID/$(basename "$TARGET_DISK")"
-    RAW_MOVED=1
     ok "Image nach $UNUSED verschoben (kein qm disk import nötig)."
   else
     log "Importiere Disk nach $STORAGE (qm disk import, dauert) ..."
