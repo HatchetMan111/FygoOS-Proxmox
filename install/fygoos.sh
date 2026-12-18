@@ -127,6 +127,30 @@ storage_available_kib() { # storage_available_kib <storage> – freie KiB laut p
 storage_type_of() { # storage_type_of <storage>
   pvesm status --storage "$1" 2>/dev/null | awk -v s="$1" '$1==s {print $2; exit}' || true
 }
+storage_dir_path() { # storage_dir_path <storage> – Basis-Pfad bei dir-Storage (leer bei lvmthin etc.)
+  pvesh get "/storage/$1" --output-format json 2>/dev/null \
+    | sed -n 's/.*"path":"\([^"]*\)".*/\1/p' | head -n1 || true
+}
+storage_accepts_move() { # dir-Storage auf DEMSELBEN Dateisystem wie der Download-Cache? -> Image per mv statt Copy
+  local d
+  [ "$(storage_type_of "$1")" = "dir" ] || return 1
+  d="$(storage_dir_path "$1")"
+  [ -n "$d" ] && [ -d "$d" ] || return 1
+  [ "$(stat -c%d "$TMPDIR_WORK" 2>/dev/null || echo x)" = "$(stat -c%d "$d" 2>/dev/null || echo y)" ]
+}
+storage_fits_image() { # storage_fits_image <storage> <need_kib> – images-Content + genug Platz (oder Move-Fast-Path)
+  local s="$1" need="$2" free
+  storage_supports_images "$s" || return 1
+  free="$(storage_available_kib "$s" || true)"
+  [ -n "$free" ] || return 1
+  if storage_accepts_move "$s"; then
+    # Image liegt auf demselben Dateisystem und wird per mv in die Storage verschoben
+    # (kein zweiter 7-GB-Copy) – nur etwas Puffer für efidisk/System reicht.
+    [ "$free" -ge 524288 ]   # 512 MB
+  else
+    [ "$free" -ge "$need" ]
+  fi
+}
 storage_candidates_images() { # aktive Storages mit images-Content, Wunschreihenfolge zuerst
   local all pref
   all="$(pvesm status --content images 2>/dev/null | awk 'NR>1 && $3=="active" {print $1}' || true)"
@@ -163,23 +187,30 @@ check_storage_space() { # check_storage_space <raw-datei> – schützt Thin-Pool
     return 0
   fi
   free_kib="$(storage_available_kib "$STORAGE" || true)"
-  if storage_supports_images "$STORAGE" && [ -n "${free_kib:-}" ] && [ "$free_kib" -ge "$need_kib" ]; then
-    log "Platzprüfung: $STORAGE hat $(kib_to_gib "$free_kib") GB frei, Image braucht $(kib_to_gib "$need_kib") GB – ok."
+  if storage_fits_image "$STORAGE" "$need_kib"; then
+    if storage_accepts_move "$STORAGE"; then
+      log "Platzprüfung: $STORAGE (dir, gleiches Dateisystem) – entpacktes Image wird per mv übernommen (kein Zweit-Copy), frei: $(kib_to_gib "$free_kib") GB – ok."
+    else
+      log "Platzprüfung: $STORAGE hat $(kib_to_gib "$free_kib") GB frei, Image braucht $(kib_to_gib "$need_kib") GB – ok."
+    fi
     return 0
   fi
   if [ "${STORAGE_AUTO:-0}" = "1" ]; then
     while IFS= read -r cand; do
       [ -n "$cand" ] || continue
       [ "$cand" = "$STORAGE" ] && continue
-      free_kib="$(storage_available_kib "$cand" || true)"
-      if storage_supports_images "$cand" && [ -n "${free_kib:-}" ] && [ "$free_kib" -ge "$need_kib" ]; then
+      if storage_fits_image "$cand" "$need_kib"; then
         picked="$cand"; break
       fi
     done <<< "$(storage_candidates_images)"
     if [ -n "$picked" ]; then
       warn "Storage '$STORAGE' hat zu wenig Platz (frei: $(kib_to_gib "$(storage_available_kib "$STORAGE" || true)") GB, Image braucht $(kib_to_gib "$need_kib") GB) – weiche automatisch auf '$picked' aus."
       STORAGE="$picked"
-      log "Storage (Auto-Auswahl nach Platzprüfung): $STORAGE"
+      if storage_accepts_move "$picked"; then
+        log "Storage (Auto-Auswahl nach Platzprüfung): $picked (Move-Modus, gleiches Dateisystem – kein Zweit-Copy)"
+      else
+        log "Storage (Auto-Auswahl nach Platzprüfung): $picked"
+      fi
       return 0
     fi
   fi
@@ -982,7 +1013,6 @@ if [ -n "${ZIP_FILE:-}" ] && [ "$DRY_RUN" != "1" ] && [ -s "$RAW_FILE" ] && [ -s
   ZIP_RESUMED=1
   ok "Entpacktes Image vorhanden und vollständig ($RAW_FILE, $(raw_size_of "$RAW_FILE") Bytes) – kein Download/Entpacken nötig."
   log "Image-Typ: $(file -b "$RAW_FILE" 2>/dev/null || echo unbekannt)"
-  sha256sum "$RAW_FILE" 2>/dev/null | tee -a "$LOG" || true
 fi
 
 if [ -n "${ZIP_FILE:-}" ] && [ "$ZIP_RESUMED" = "0" ]; then
@@ -1092,8 +1122,24 @@ if [ -n "${ZIP_FILE:-}" ] && [ "$ZIP_RESUMED" = "0" ]; then
         fi
       fi
     fi
+    # Bei knappem Platz Nullblöcke zu Löchern machen (Inhalt bleibt identisch, spart oft ~2 GB):
+    # unzip schreibt auch Nullbytes, qm disk import erzeugt dagegen ein dünnes Ziel.
+    if command -v fallocate >/dev/null 2>&1 && [ -s "$RAW_FILE" ]; then
+      RAW_KIB=$(( ($(raw_size_of "$RAW_FILE") + 1023) / 1024 ))
+      ALLOC_KIB="$(du -k "$RAW_FILE" 2>/dev/null | awk '{print $1; exit}' || echo 0)"
+      FREE_WORK_KIB="$(free_kib_of "$TMPDIR_WORK" || true)"
+      if [ -n "${FREE_WORK_KIB:-}" ] && [ "$FREE_WORK_KIB" -lt "$(( RAW_KIB + RAW_KIB / 2 ))" ] \
+         && [ "${ALLOC_KIB:-0}" -gt "$(( RAW_KIB / 2 ))" ]; then
+        log "Platz knapp – mache Nullblöcke im Image zu Löchern (fallocate -d, Inhalt bleibt gleich) ..."
+        if fallocate -d "$RAW_FILE" >>"$LOG" 2>&1; then
+          NEW_ALLOC_KIB="$(du -k "$RAW_FILE" 2>/dev/null | awk '{print $1; exit}' || echo 0)"
+          ok "Image belegt $(kib_to_gib "$NEW_ALLOC_KIB") GB statt $(kib_to_gib "$ALLOC_KIB") GB auf der Platte (logische Größe unverändert)."
+        else
+          warn "fallocate -d fehlgeschlagen – weiter ohne."
+        fi
+      fi
+    fi
     log "Image-Typ: $(file -b "$RAW_FILE" 2>/dev/null || echo unbekannt)"
-    sha256sum "$RAW_FILE" 2>/dev/null | tee -a "$LOG" || true
   fi
 elif [ -n "${XZ_FILE:-}" ]; then
   if [ ! -s "$XZ_FILE" ]; then
@@ -1154,7 +1200,6 @@ elif [ -n "${XZ_FILE:-}" ]; then
       fi
     fi
     log "Image-Typ: $(file -b "$RAW_FILE" 2>/dev/null || echo unbekannt)"
-    sha256sum "$RAW_FILE" 2>/dev/null | tee -a "$LOG" || true
   fi
 else
   # Direktes .img/.raw/.bin ohne Archiv: RAW_FILE zeigt bereits auf TMPDIR_WORK/<name> –
@@ -1210,17 +1255,35 @@ if [ "${SERIAL_CONSOLE:-0}" = "1" ]; then
   fi
 fi
 
-# ---------- Disk importieren + als Bootdisk einhängen ----------
-log "Importiere Disk nach $STORAGE (qm disk import, dauert) ..."
+# ---------- Disk importieren/übernehmen + als Bootdisk einhängen ----------
+RAW_MOVED=0
 if [ "$DRY_RUN" = "1" ]; then
+  log "Importiere Disk nach $STORAGE (qm disk import, dauert) ..."
   echo "[DRY] qm disk import $VMID $RAW_FILE $STORAGE"
   echo "[DRY] qm set $VMID --${BOOT_DEV} $STORAGE:vm-$VMID-disk-0 --boot order=${BOOT_DEV}"
   if [ "${GRUB_TWEAK:-1}" = "1" ]; then echo "[DRY] GRUB-Tweak: kpartx ESP mappen, grub.cfg + syslinux/*.cfg sichern, s/i915.modeset=1/i915.modeset=0 nomodeset/"; else echo "[DRY] GRUB-Tweak deaktiviert"; fi
   echo "[DRY] GPT-Backup fixieren (sgdisk -e), falls sgdisk vorhanden"
 else
-  run qm disk import "$VMID" "$RAW_FILE" "$STORAGE" 2>&1 | tee -a "$LOG"
-  UNUSED="$(qm config "$VMID" | grep -oP '^unused0: \K[^,]+' | head -n1 || true)"
-  [ -n "${UNUSED:-}" ] || { echo "[XX] unused0 nach 'qm disk import' nicht gefunden (qm config $VMID prüfen)." >&2; exit 1; }
+  if storage_accepts_move "$STORAGE" && [ -s "$RAW_FILE" ]; then
+    # Fast-Path: Dir-Storage auf demselben Dateisystem – das entpackte Image wird per mv
+    # direkt zum VM-Volume (kein zweiter 7-GB-Copy, kein zusätzlicher Platzbedarf).
+    log "Übernehme entpacktes Image direkt nach $STORAGE (gleiches Dateisystem, kein Zweit-Copy) ..."
+    IMG_DIR="$(storage_dir_path "$STORAGE")/images/$VMID"
+    mkdir -p "$IMG_DIR"
+    DISK_N=1
+    while [ -e "$IMG_DIR/vm-${VMID}-disk-${DISK_N}.raw" ]; do DISK_N=$((DISK_N+1)); done
+    TARGET_DISK="$IMG_DIR/vm-${VMID}-disk-${DISK_N}.raw"
+    run mv "$RAW_FILE" "$TARGET_DISK"
+    chmod 640 "$TARGET_DISK" 2>/dev/null || true
+    UNUSED="$STORAGE:$VMID/$(basename "$TARGET_DISK")"
+    RAW_MOVED=1
+    ok "Image nach $UNUSED verschoben (kein qm disk import nötig)."
+  else
+    log "Importiere Disk nach $STORAGE (qm disk import, dauert) ..."
+    run qm disk import "$VMID" "$RAW_FILE" "$STORAGE" 2>&1 | tee -a "$LOG"
+    UNUSED="$(qm config "$VMID" | grep -oP '^unused0: \K[^,]+' | head -n1 || true)"
+    [ -n "${UNUSED:-}" ] || { echo "[XX] unused0 nach 'qm disk import' nicht gefunden (qm config $VMID prüfen)." >&2; exit 1; }
+  fi
   # Forum-bewährt: als SATA einhängen (SCSI/IDE/VirtIO booten oft gar nicht)
   run qm set "$VMID" --"$BOOT_DEV" "$UNUSED" 2>&1 | tee -a "$LOG"
   run qm set "$VMID" --boot "order=${BOOT_DEV}" 2>&1 | tee -a "$LOG"
@@ -1414,8 +1477,10 @@ if [ "$START" = "1" ]; then
 fi
 
 # Aufräumen nur bei Erfolg (bei Fehler Dateien für Re-Analyse liegen lassen)
-if [ "$DRY_RUN" = "0" ] && [ -n "${RAW_FILE:-}" ] && [ -f "$RAW_FILE" ]; then
-  log "Räume $TMPDIR_WORK auf (Image-Cache wird gelöscht, VM-Disk bleibt auf $STORAGE) ..."
+if [ "$DRY_RUN" = "0" ] && [ -n "${RAW_FILE:-}" ]; then
+  if [ -f "$RAW_FILE" ]; then
+    log "Räume $TMPDIR_WORK auf (Image-Cache wird gelöscht, VM-Disk bleibt auf $STORAGE) ..."
+  fi
   rm -f "$RAW_FILE" "${RAW_FILE}.size" ${XZ_FILE:+$XZ_FILE} ${ZIP_FILE:+$ZIP_FILE} 2>/dev/null || true
 fi
 
