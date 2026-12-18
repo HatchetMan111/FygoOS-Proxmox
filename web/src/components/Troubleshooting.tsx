@@ -64,18 +64,31 @@ qm start 100`}</Cmd>
         </p>
       </Item>
 
+      <Item summary="Kernel-Panic „invalid opcode“ / AVX fehlt">
+        <p>
+          FydeOS <code>iris</code>/<code>apu</code> nutzen AVX-Instruktionen (<code>libselinux</code>). CPUs ohne
+          AVX-Flag – z. B. Celeron J4105/N4100 (Gemini Lake) – panicken in <code>init</code> mit{' '}
+          <code>invalid opcode</code>. <code>auto</code> erkennt das per <code>lscpu</code> und nimmt <code>slim</code>;
+          bei manueller Variante entsprechend:
+        </p>
+        <Cmd>{`VARIANT=slim bash -c "$(wget -qLO - \\
+  https://raw.githubusercontent.com/HatchetMan111/FygoOS-Proxmox/main/install/fygoos.sh)"`}</Cmd>
+      </Item>
+
       <Item summary="Kernel-Log mitlesen (Serial Console)">
         <p>
-          Mit Serial-Console hängt der Installer <code>console=tty0 console=ttyS0,115200n8</code> an die
-          Kernel-Zeilen in <code>grub.cfg</code> und an alle syslinux-Appends (idempotent) – das Log erscheint
-          dadurch im noVNC **und** per <code>qm terminal</code>:
+          Mit Serial-Console hängt der Installer{' '}
+          <code>console=tty0 console=ttyS0,115200n8 earlycon=uart,io,0x3f8,115200n8</code> an die Kernel-Zeilen in{' '}
+          <code>grub.cfg</code> und an alle syslinux-Appends (idempotent) – das Log erscheint dadurch im noVNC{' '}
+          <strong>und</strong> per <code>qm terminal</code> (<code>earlycon</code> ist nötig, der FydeOS-Kernel hat
+          keine 8250-Serienkonsole):
         </p>
         <Cmd>{`bash fygoos.sh --serial-console
 qm terminal 100     # Kernel-Log live (beenden: Strg+O)
-timeout 60 socat - UNIX-CONNECT:/var/run/qemu-server/100.serial   # nicht-interaktiv`}</Cmd>
+timeout 60 socat -u UNIX-CONNECT:/var/run/qemu-server/100.serial0 -   # nicht-interaktiv (QEMU-Socket .serial0)`}</Cmd>
         <p>
           Die letzten Zeilen vor dem Stillstand nennen die echte Ursache (<code>Waiting for root device</code>,{' '}
-          <code>Kernel panic</code>, Treiber-Fehler).
+          <code>Kernel panic</code>, <code>invalid opcode</code>, Treiber-Fehler).
         </p>
       </Item>
 

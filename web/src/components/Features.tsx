@@ -9,7 +9,7 @@ const FEATURES = [
   },
   {
     title: 'Thin-Pool-Wache',
-    text: 'Vor der Abfrage zeigt der Installer die LVM-Thin-Füllstände. Data% über ~85 % = kritisch – Lehre aus einem vollgelaufenen pve/data.',
+    text: 'Vor der Abfrage zeigt der Installer die LVM-Thin-Füllstände; vor qm create prüft er die echte Image-Größe gegen den freien Platz der Ziel-Storage und weicht bei Auto-Auswahl auf ein Storage mit genug Platz aus. Data% über ~85 % = kritisch – Lehre aus einem vollgelaufenen pve/data.',
   },
   {
     title: 'GRUB-/syslinux-Tweak',
@@ -17,7 +17,7 @@ const FEATURES = [
   },
   {
     title: 'Serial-Console-Debug',
-    text: 'Optional console=tty0 + ttyS0 in grub.cfg und syslinux (idempotent) + serial0 – Kernel-Log parallel im noVNC und per qm terminal. Ein Boot-Watch liest nach dem Start 60 s mit und wertet aus.',
+    text: 'console=tty0 + ttyS0 + earlycon in grub.cfg und syslinux (idempotent) + serial0 – Kernel-Log parallel im noVNC und per qm terminal. Ein Boot-Watch liest nach dem Start 65 s über den QEMU-Socket .serial0 mit und wertet aus (inkl. AVX-/invalid-opcode-Hinweis).',
   },
   {
     title: 'Doctor statt Neuinstallation',

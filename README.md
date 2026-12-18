@@ -46,7 +46,7 @@ FORCE=1 bash fygoos.sh     # Platzprüfung der Storage überspringen (nur mit Gr
 |---|---|
 | VM-Name | `fygoos` |
 | Zweck | FygoOS/FydeOS als Desktop-VM (ChromeOS-artig, inkl. Android-/Linux-Support) |
-| Image | FydeOS-for-PC **v23** per `VARIANT`: `auto` (Default, `lscpu`: AMD→`apu`, Celeron/Pentium→`iris` (UHD 600 = Gen9), sonst Intel→`iris`), dazu SHA-256-Prüfung nach Download **und** bei bereits vorhandenem ZIP-Cache. `slim` nur explizit wählen (hängt auf manchen QEMU-Hosts schon im Bootloader – Livefall). `legacy` nur mit eigener `--image-url` (`.bin.zip` manuell laden, per `scp` nach `/var/tmp`, dann `IMAGE_URL=file:///var/tmp/<datei>.bin.zip`) – eigene URL schlägt die Variante immer |
+| Image | FydeOS-for-PC **v23** per `VARIANT`: `auto` (Default, `lscpu`: **kein AVX→`slim`**, AMD→`apu`, Celeron/Pentium mit AVX→`iris`, sonst Intel→`iris`), dazu SHA-256-Prüfung nach Download **und** bei bereits vorhandenem ZIP-Cache. `slim` ist Pflicht bei CPUs ohne AVX-Flag (z. B. Celeron J4105/N4100): `iris`/`apu` panicken dort in `init` mit `invalid opcode` (`libselinux`/AVX). `legacy` nur mit eigener `--image-url` (`.bin.zip` manuell laden, per `scp` nach `/var/tmp`, dann `IMAGE_URL=file:///var/tmp/<datei>.bin.zip`) – eigene URL schlägt die Variante immer |
 | Image-Format | v23 `.bin.zip` (per `unzip`, inkl. SHA-256-Prüfung); eigene `.img.xz`-URL entpackt per `xz -d` – **kein** `.ova` (nur VMware, bootet unter KVM meist nicht) |
 | Standard-Ressourcen | 4 vCPU (Typ `host`) / 8192 MB RAM / 32 GB Disk (RAM bewusst hoch: 2 GB = Reboot-Loop, 4096 teils Hänger) |
 | NIC | `virtio` (Default), Fallback `--nic e1000` falls die VM kein Netz bekommt |
@@ -56,7 +56,7 @@ FORCE=1 bash fygoos.sh     # Platzprüfung der Storage überspringen (nur mit Gr
 
 Das Skript (`set -euo pipefail`, `trap ERR` mit Befehl+Zeile+Exit-Code) installiert fehlende Helfer (`curl`/`xz`/`unzip`/`kpartx`/`sgdisk`/`socat`) bei Bedarf automatisch per apt nach:
 1. prüft root/`qm`/`pvesh`/`pvesm`, nimmt die nächste freie VMID, erkennt Storage (`local-lvm` > `local-zfs` > `local`, bevorzugt aktive Storages mit `images`-Content) und Bridge (`vmbr0`),
-2. löst die Variante auf (`auto` per `lscpu`: AMD→`apu`, Celeron/Pentium→`iris`, sonst Intel→`iris`; eigene `--image-url` gewinnt immer) und prüft die URL per Preflight **vor** `qm create` (`file://`-Pfade werden im Dateisystem geprüft),
+2. löst die Variante auf (`auto` per `lscpu`: kein AVX→`slim`, AMD→`apu`, Celeron/Pentium (AVX)→`iris`, sonst Intel→`iris`; eigene `--image-url` gewinnt immer) und prüft die URL per Preflight **vor** `qm create` (`file://`-Pfade werden im Dateisystem geprüft),
 3. **lädt und entpackt das Image vor der VM-Erstellung** (`.bin.zip` per `unzip` mit SHA-256-Hartprüfung – auch für den ZIP-Cache –, `.img.xz` per `xz -d` mit `xz -t`, unkomprimierte `.img/.raw/.bin` direkt). Ein abgebrochenes Entpacken wird erkannt: Die entpackte Datei muss exakt der Eintragsgröße im Archiv entsprechen, sonst wird sie gelöscht und neu entpackt (kein Import eines angeschnittenen Images); vorher prüft das Script den freien Platz in `/var/tmp` – ein kaputter Download hinterlässt keine VM-Leiche,
 4. **Platzprüfung der Ziel-Storage** gegen die echte Image-Größe (+5 % Puffer, `FORCE=1` überspringt): reicht der Platz nicht, weicht die Auto-Auswahl auf das nächste aktive Storage mit `images`-Content und genug Platz aus; sonst Abbruch mit Kandidatenliste, bevor eine VM entsteht oder ein Thin-Pool vollläuft,
 5. erstellt die VM (`ostype l26`, `cpu host`, UEFI+efidisk ohne Secure-Boot-Keys, Netz je nach `--nic`, `vga std`, Guest-Agent aus, `onboot: 1`) und importiert die Disk per `qm disk import` als Bootdisk (Default `sata0`, Boot-Order gesetzt, auf Zielgröße erweitert),
@@ -68,11 +68,11 @@ Das Skript (`set -euo pipefail`, `trap ERR` mit Befehl+Zeile+Exit-Code) installi
 ```bash
 bash fygoos.sh --serial-console   # oder SERIAL_CONSOLE=1 (ist inzwischen Default; SERIAL_CONSOLE=0 = aus)
 qm terminal <VMID>                # Kernel-Log live (Beenden: Ctrl+O)
-# nicht-interaktiv mitschneiden:
-timeout 60 socat - UNIX-CONNECT:/var/run/qemu-server/<VMID>.serial
+# nicht-interaktiv mitschneiden (QEMU-Socket heißt <VMID>.serial0, -u = nur lesen):
+timeout 60 socat -u UNIX-CONNECT:/var/run/qemu-server/<VMID>.serial0 -
 ```
 
-Das hängt `console=tty0 console=ttyS0,115200n8` an alle syslinux-`append`-Zeilen **und** die Kernel-Zeilen in `grub.cfg` (idempotent: kein Doppel-Eintrag) und legt `serial0` an – das Kernel-Log erscheint dadurch **parallel im noVNC und per `qm terminal`** (nur ttyS0 allein würde noVNC schwarz lassen und wie ein Hänger wirken). Direkt nach dem Start liest ein **Boot-Watch** 60 s Kernel-Log und wertet es aus: bei `Waiting for root device`, Kernel-Panic oder stummer Konsole stehen die passenden Fix-Befehle sofort im Terminal.
+Das hängt `console=tty0 console=ttyS0,115200n8 earlycon=uart,io,0x3f8,115200n8` an alle syslinux-`append`-Zeilen **und** die Kernel-Zeilen in `grub.cfg` (idempotent: kein Doppel-Eintrag) und legt `serial0` an – das Kernel-Log erscheint dadurch **parallel im noVNC und per `qm terminal`**. `earlycon` ist nötig: der FydeOS-Kernel hat keine 8250-Serienkonsole, ohne `earlycon` bleibt der Serial-Socket stumm. Direkt nach dem Start liest ein **Boot-Watch** 65 s Kernel-Log (Socket `<VMID>.serial0`, unidirektional via `socat -u`) und wertet es aus: bei `Waiting for root device`, `Kernel panic` (inkl. `invalid opcode`/AVX-Hinweis auf `slim`), `No bootable device` oder stummer Konsole stehen die passenden Fix-Befehle sofort im Terminal.
 
 ## Storage voll? Platzprüfung, Auto-Ausweich und Aufräumen
 
@@ -112,7 +112,7 @@ Setzt `VGA=none` + `SERIAL_CONSOLE=1` (die serielle Konsole und der Boot-Watch l
 ```bash
 qm stop <ID> && qm destroy <ID> --purge   # alte VM weg (spart Thin-Pool-Platz)
 VARIANT=auto NIC=e1000 VGA=virtio BIOS=seabios bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/FygoOS-Proxmox/main/install/fygoos.sh)"
-# VARIANT: auto (Default, lscpu: AMD→apu, Celeron/Pentium→iris, Intel→iris) | apu | iris | slim (explizit) | legacy
+# VARIANT: auto (Default, lscpu: kein AVX→slim, AMD→apu, Celeron/Pentium mit AVX→iris, Intel→iris) | apu | iris | slim | legacy
 #          nur legacy hat keinen Direkt-Link → .bin.zip manuell laden, scp nach /var/tmp,
 #          dann IMAGE_URL=file:///var/tmp/<datei>.bin.zip ...
 # GRUB-Tweak abschalten: GRUB_TWEAK=0 ...  bzw.  bash fygoos.sh --no-grub-tweak
@@ -174,7 +174,7 @@ qm stop 100 && qm destroy 100 --purge                            # Deinstall
 - Jeder Fehler gibt Befehl + Zeile + Exit-Code aus, Voll-Log unter `/tmp/fygoos-install-*.log`. Wurde die VM schon angelegt, nennt die Fehlermeldung auch den Aufräum- bzw. Doctor-Befehl.
 - `bash fygoos.sh --debug` für `bash -x`-Trace.
 - Bestehende VM klemmt? `bash fygoos.sh --doctor --vmid <ID>` (nur prüfen) bzw. `--fix` (reparieren + Kernel-Log auswerten) — siehe oben.
-- Häufig: falsche Image-Variante (apu vs iris/slim), SeaBIOS statt OVMF, `cpu: kvm64` statt `host`, zu wenig RAM.
+- Häufig: falsche Image-Variante (AVX-lose CPUs wie Celeron J4105 brauchen `slim`, sonst `invalid opcode` in `libselinux`/`init`), SeaBIOS statt OVMF, `cpu: kvm64` statt `host`, zu wenig RAM, Bootdisk `virtio0` (FydeOS-Kernel hat keinen eingebauten VirtIO-Block-Treiber – `sata0` verwenden).
 
 ## Dateien
 

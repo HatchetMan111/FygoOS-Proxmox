@@ -66,7 +66,7 @@ export const VARIANTS: VariantInfo[] = [
     label: 'auto',
     cpu: 'jede CPU',
     gpu: 'automatisch',
-    note: 'Erkennt per lscpu: AMD → apu, Celeron/Pentium → iris (UHD 600 = Gen9), sonst Intel → iris. Standard-Empfehlung.',
+    note: 'Erkennt per lscpu: kein AVX → slim, AMD → apu, Celeron/Pentium mit AVX → iris, sonst Intel → iris. Standard-Empfehlung.',
   },
   {
     key: 'apu',
@@ -80,14 +80,14 @@ export const VARIANTS: VariantInfo[] = [
     label: 'iris',
     cpu: 'Intel Core 6.–14. Gen',
     gpu: 'HD/UHD/Xe',
-    note: 'v23-Direktlink, SHA-256-Prüfung aktiv.',
+    note: 'v23-Direktlink, SHA-256-Prüfung aktiv. Braucht AVX – auf AVX-losen CPUs (z. B. Celeron J4105) panickt init mit „invalid opcode“; dann slim nehmen.',
   },
   {
     key: 'slim',
     label: 'slim',
     cpu: 'Intel Celeron/Pentium ~2015–2019 (z. B. J4105)',
     gpu: 'UHD 600',
-    note: 'v23-Direktlink, SHA-256-Prüfung aktiv. Achtung: Hängt auf manchen QEMU-Hosts schon im Bootloader (Livefall) – für Celeron-Hosts lieber iris.',
+    note: 'v23-Direktlink, SHA-256-Prüfung aktiv. Nicht-AVX-Build – Pflicht für CPUs ohne AVX-Flag; auto wählt slim automatisch.',
   },
   {
     key: 'legacy',

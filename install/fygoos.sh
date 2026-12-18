@@ -45,13 +45,12 @@ STORAGE="${STORAGE:-}"                 # leer = Auto-Erkennung (local-lvm > loca
 BRIDGE="${BRIDGE:-}"                   # leer = vmbr0 falls vorhanden, sonst erste vmbr*
 NIC="${NIC:-virtio}"                   # virtio (Default) oder e1000 (Fallback falls FygoOS kein Netz bekommt)
 # Welche FydeOS-for-PC-Variante (Host-CPU/GPU passend wählen!):
-#   auto   = per lscpu erkennen (AMD -> apu, Celeron/Pentium -> iris, sonst Intel -> iris)
+#   auto   = per lscpu erkennen (kein AVX -> slim, AMD -> apu, Celeron/Pentium mit AVX -> iris, sonst Intel -> iris)
 #   apu    = AMD-Grafik (AMD- oder Intel-CPU ab ~2011 + AMD-GPU) – Direkt-Link v23, SHA-256-Prüfung
 #   iris   = Intel Modern (Intel Core 6.-14. Gen mit HD/UHD/Xe) – Direkt-Link v23, SHA-256-Prüfung.
-#            Auch der Default für Celeron/Pentium (UHD 600 ist Gen9/Iris-Klasse) – das slim-Image
-#            hängt auf manchen QEMU-Hosts schon im Bootloader, bevor der Kernel startet (Livefall).
+#            Braucht AVX! Ohne AVX (z. B. Celeron J4105/N4100) panickt init mit "invalid opcode" -> slim.
 #   slim   = Intel Slim (Celeron/Pentium ca. 2015-2019, z. B. J4105) – Direkt-Link v23, SHA-256-Prüfung.
-#            Nur explizit wählen; auto nimmt bewusst iris.
+#            non-AVX-Build; auto wählt slim, sobald das CPU-Flag "avx" fehlt.
 #   legacy = Intel Legacy (Core 3.-5. Gen, supportet FydeOS nicht mehr) – KEIN Direkt-Link:
 #            .bin.zip manuell laden, per scp nach /var/tmp kopieren und per
 #            --image-url file:///var/tmp/<datei>.bin.zip übergeben.
@@ -351,23 +350,39 @@ describe_partitions() { # describe_partitions <disk-device> – Diagnose: Label+
 }
 
 capture_serial() { # capture_serial <VMID> <sekunden> – Kernel-Log in $BOOT_LOG + ins Logfile
-  local _vmid="$1" _secs="${2:-45}"
-  BOOT_LOG="$(timeout "$_secs" socat - "UNIX-CONNECT:/var/run/qemu-server/${_vmid}.serial" 2>/dev/null || true)"
+  local _vmid="$1" _secs="${2:-45}" _sock
+  # QEMU legt den Serial-Socket als <vmid>.serial0 an (nicht .serial); ältere PVE: .serial.
+  _sock="/var/run/qemu-server/${_vmid}.serial0"
+  [ -S "$_sock" ] || _sock="/var/run/qemu-server/${_vmid}.serial"
+  if [ -S "$_sock" ]; then
+    # -u = nur Socket->stdout lesen: mit 'socat -' schließt EOF auf stdin (Pipe/nohup)
+    # die Verbindung sofort und QEMU verwirft die Boot-Ausgabe.
+    BOOT_LOG="$(timeout "$_secs" socat -u "UNIX-CONNECT:$_sock" - 2>/dev/null || true)"
+  else
+    BOOT_LOG=""
+  fi
   printf '%s\n' "${BOOT_LOG:-}" >>"$LOG" 2>/dev/null || true
 }
 
 CAPTURE_PID=""
-capture_start() { # capture_start <VMID> <sekunden> – Hintergrund-Capture abNow (Socket entsteht evtl. erst beim Start)
+capture_start() { # capture_start <VMID> <sekunden> – Hintergrund-Capture ab jetzt (Socket entsteht erst beim Start)
   # WICHTIG: vor 'qm start' aufrufen – nachträglich verbundenes socat verpasst die Boot-Zeilen (kein Puffer).
   local _vmid="$1" _secs="${2:-60}"
   CAPTURE_TMP="$(mktemp /tmp/fygoos-serial.XXXXXX)"
   (
+    _sock="/var/run/qemu-server/${_vmid}.serial0"
     _end=$((SECONDS + _secs))
     while [ "$SECONDS" -lt "$_end" ]; do
-      if timeout "$_secs" socat - "UNIX-CONNECT:/var/run/qemu-server/${_vmid}.serial" >>"$CAPTURE_TMP" 2>/dev/null; then
-        break
+      if [ ! -S "$_sock" ] && [ -S "/var/run/qemu-server/${_vmid}.serial" ]; then
+        _sock="/var/run/qemu-server/${_vmid}.serial"
       fi
-      sleep 1
+      if [ -S "$_sock" ]; then
+        _left=$(( _end - SECONDS )); [ "$_left" -gt 0 ] || _left=1
+        timeout "$_left" socat -u "UNIX-CONNECT:$_sock" - >>"$CAPTURE_TMP" 2>/dev/null || true
+        [ "$SECONDS" -lt "$_end" ] && sleep 0.5
+      else
+        sleep 0.2
+      fi
     done
   ) &
   CAPTURE_PID=$!
@@ -384,14 +399,24 @@ capture_collect() { # capture_collect [wait|now] – Ergebnis in $BOOT_LOG; "now
   CAPTURE_PID=""
 }
 
+SERIAL_ARGS="console=tty0 console=ttyS0,115200n8"
+EARLYCON_ARGS="earlycon=uart,io,0x3f8,115200n8"
+
 patch_grub_console() { # patch_grub_console <grub.cfg> – console=tty0+ttyS0 verifiziert eintragen; 0 = danach vorhanden
   local f="$1"
   grep -q 'console=ttyS0' "$f" 2>/dev/null && return 0
-  sed -i '/root=/s/$/ console=tty0 console=ttyS0,115200n8/' "$f" 2>>"$LOG" || return 1
+  sed -i "/root=/s/\$/ $SERIAL_ARGS/" "$f" 2>>"$LOG" || return 1
   grep -q 'console=ttyS0' "$f" 2>/dev/null && return 0
   # Manche grub.cfg führen Kernel-Parameter ohne root= auf der linux-Zeile
-  sed -i '/^[[:space:]]*linuxefi\?[[:space:]]/s/$/ console=tty0 console=ttyS0,115200n8/' "$f" 2>>"$LOG" || return 1
+  sed -i "/^[[:space:]]*linuxefi\\?[[:space:]]/s/\$/ $SERIAL_ARGS/" "$f" 2>>"$LOG" || return 1
   grep -q 'console=ttyS0' "$f" 2>/dev/null
+}
+
+patch_grub_earlycon() { # patch_grub_earlycon <grub.cfg> – earlycon an console=ttyS0-Zeilen (sonst ist qm terminal stumm)
+  local f="$1"
+  grep -q 'earlycon=' "$f" 2>/dev/null && return 0
+  sed -i "/console=ttyS0/s/\$/ $EARLYCON_ARGS/" "$f" 2>>"$LOG" || return 1
+  grep -q 'earlycon=' "$f" 2>/dev/null
 }
 
 serial_verdict() { # $1=VMID  $2=Volid der Bootdisk  $3=Boot-Device (sata0|virtio0|scsi0)
@@ -426,6 +451,10 @@ serial_verdict() { # $1=VMID  $2=Volid der Bootdisk  $3=Boot-Device (sata0|virti
   elif printf '%s' "$BOOT_LOG" | grep -qiE 'Kernel panic|not syncing'; then
     warn "Kernel panic – die letzten Zeilen nennen die Ursache:"
     printf '%s\n' "$BOOT_LOG" | tail -15 | sed 's/^/     /'
+    if printf '%s' "$BOOT_LOG" | grep -qiE 'invalid opcode|illegal instruction'; then
+      echo "     CPU-Befehlssatz passt nicht zum Image (typisch: AVX fehlt, z. B. Celeron J4105 mit iris-Image)."
+      echo "     Fix: Neuinstallation mit VARIANT=slim (auto wählt slim bei CPUs ohne AVX)."
+    fi
   elif printf '%s' "$BOOT_LOG" | grep -qiE 'Welcome to|login|fydeos|chrome|startup'; then
     ok "Boot sieht lebendig aus – erster Boot dauert Minuten, im noVNC abwarten."
   else
@@ -543,6 +572,17 @@ doctor() {
                     ok "FIX: console=tty0+ttyS0 ergänzt (Log im noVNC UND per qm terminal, verifiziert)."; fixes=$((fixes+1))
                   else
                     warn "FIX console NICHT wirksam – keine root=/linux-Zeile in der grub.cfg getroffen. Datei manuell prüfen."
+                  fi
+                fi
+              fi
+              # earlycon nötig: der FydeOS-Kernel hat keine 8250-Konsole – ohne earlycon bleibt qm terminal stumm
+              if grep -q 'console=ttyS0' "$grubcfg" 2>/dev/null && ! grep -q 'earlycon=' "$grubcfg" 2>/dev/null; then
+                warn "grub.cfg: kein earlycon – 'qm terminal' bleibt auf diesem Kernel stumm."
+                if [ "$FIX" = "1" ]; then
+                  if patch_grub_earlycon "$grubcfg"; then
+                    ok "FIX: earlycon ergänzt (Kernel-Log per qm terminal lesbar, verifiziert)."; fixes=$((fixes+1))
+                  else
+                    warn "FIX earlycon fehlgeschlagen."
                   fi
                 fi
               fi
@@ -839,12 +879,15 @@ SHA_SLIM="4679828fcc5300c2006a988076e8846ad5c77d7a7a45eb3c8bfcdc478f1cb2c8"
 EXPECT_SHA=""
 if [ "$VARIANT" = "auto" ]; then
   CPUINFO="$(lscpu 2>/dev/null || cat /proc/cpuinfo 2>/dev/null || true)"
-  if echo "$CPUINFO" | grep -qi "AuthenticAMD"; then
+  if ! echo "$CPUINFO" | grep -qw "avx"; then
+    # FydeOS iris/apu/legacy nutzen AVX (vxorps in libselinux & Co.): ohne AVX panict init[1]
+    # mit "invalid opcode" (Livefall Celeron J4105, Gemini Lake). slim ist der non-AVX-Build.
+    VARIANT="slim"; log "CPU-Erkennung: kein AVX -> Variante slim (iris/apu würden mit 'invalid opcode' in init panicken)"
+  elif echo "$CPUINFO" | grep -qi "AuthenticAMD"; then
     VARIANT="apu"; log "CPU-Erkennung: AMD -> Variante apu"
   elif echo "$CPUINFO" | grep -qiE "celeron|pentium"; then
-    # Bewusst iris statt slim: Die UHD 600 (Gen9) ist Iris-Klasse; das slim-Image haengt auf
-    # manchen QEMU-Hosts schon im Bootloader, bevor der Kernel startet (Livefall VM 122).
-    VARIANT="iris"; log "CPU-Erkennung: Celeron/Pentium -> Variante iris (UHD 600 = Gen9/Iris-Klasse; slim nur explizit per --variant slim)"
+    # AVX-fähige Celeron/Pentium: iris (UHD 600 = Gen9/Iris-Klasse); ohne AVX greift oben slim.
+    VARIANT="iris"; log "CPU-Erkennung: Celeron/Pentium (mit AVX) -> Variante iris (slim nur bei CPUs ohne AVX per auto)"
   elif echo "$CPUINFO" | grep -qi "GenuineIntel"; then
     VARIANT="iris"; log "CPU-Erkennung: Intel -> Variante iris (Core 6.-14. Gen). Bei Core 3.-5. Gen: --variant legacy + IMAGE_URL von https://fydeos.io/download/pc/intel-hd/"
   else
@@ -1230,13 +1273,16 @@ else
                 [ -f "$cfg" ] || continue
                 if grep -qE '^[[:space:]]*append ' "$cfg" 2>/dev/null && ! grep -q "console=ttyS0" "$cfg" 2>/dev/null; then
                   cp -n "$cfg" "$cfg.orig" 2>>"$LOG" || true
-                  if sed -i 's/^\([[:space:]]*append .*\)/\1 console=tty0 console=ttyS0,115200n8/' "$cfg" 2>>"$LOG"; then NSER=$((NSER+1)); fi
+                  if sed -i 's/^\([[:space:]]*append .*\)/\1 console=tty0 console=ttyS0,115200n8 earlycon=uart,io,0x3f8,115200n8/' "$cfg" 2>>"$LOG"; then NSER=$((NSER+1)); fi
                 elif grep -qE '^[[:space:]]*append ' "$cfg" 2>/dev/null && grep -q "console=ttyS0" "$cfg" 2>/dev/null && ! grep -q "console=tty0" "$cfg" 2>/dev/null; then
                   cp -n "$cfg" "$cfg.orig" 2>>"$LOG" || true
                   if sed -i 's/console=ttyS0/console=tty0 console=ttyS0/' "$cfg" 2>>"$LOG"; then NSER=$((NSER+1)); fi
                 fi
+                if grep -qE '^[[:space:]]*append ' "$cfg" 2>/dev/null && grep -q 'console=ttyS0' "$cfg" 2>/dev/null && ! grep -q 'earlycon=' "$cfg" 2>/dev/null; then
+                  if sed -i '/^[[:space:]]*append /s/$/ earlycon=uart,io,0x3f8,115200n8/' "$cfg" 2>>"$LOG"; then NSER=$((NSER+1)); fi
+                fi
               done
-              ok "Serial-Tweak: $NSER cfg-Datei(en) mit console=ttyS0 (Kernel-Log per 'qm terminal $VMID' lesbar)."
+              ok "Serial-Tweak: $NSER cfg-Datei(en) mit console=ttyS0+earlycon (Kernel-Log per 'qm terminal $VMID' lesbar)."
               # OVMF/GRUB-Pfad: der Kernel läuft über grub.cfg (nicht syslinux) – dort ebenfalls
               # console ergänzen, sonst bleibt 'qm terminal' auf dem Default-Pfad stumm.
               # Bewusst DOPPELT: tty0 (noVNC) + ttyS0 (qm terminal) – nur ttyS0 allein
@@ -1246,6 +1292,14 @@ else
                   ok "grub.cfg: console=tty0+ttyS0 ergänzt (Kernel-Log im noVNC UND per 'qm terminal $VMID', verifiziert)."
                 else
                   warn "grub.cfg Serial-Patch NICHT wirksam – keine root=/linux-Zeile getroffen. Kernel-Log nur im noVNC sichtbar."
+                fi
+              fi
+              # earlycon: der FydeOS-Kernel hat keine 8250-Konsole – ohne earlycon bleibt der Serial-Socket stumm.
+              if [ -n "${GRUBCFG:-}" ] && [ -f "$GRUBCFG" ] && ! grep -q 'earlycon=' "$GRUBCFG" 2>/dev/null; then
+                if patch_grub_earlycon "$GRUBCFG"; then
+                  ok "grub.cfg: earlycon ergänzt (Kernel-Log per 'qm terminal $VMID' lesbar, verifiziert)."
+                else
+                  warn "grub.cfg: earlycon NICHT ergänzt – Serial-Log bleibt ggf. stumm."
                 fi
               fi
             fi
@@ -1374,7 +1428,7 @@ fi
 echo "  Starten  : qm start $VMID     Stoppen: qm stop $VMID     Konfig: qm config $VMID"
 echo "  GRUB-Tweak: $TWEAK_STATUS"
 if [ "${SERIAL_CONSOLE:-0}" = "1" ]; then
-echo "  Kernel-Log: qm terminal $VMID  (oder: timeout 60 socat - UNIX-CONNECT:/var/run/qemu-server/$VMID.serial)"
+echo "  Kernel-Log: qm terminal $VMID  (oder: timeout 60 socat -u UNIX-CONNECT:/var/run/qemu-server/$VMID.serial0 -)"
 fi
 echo "  Log      : $LOG"
 if [ "$DRY_RUN" = "1" ]; then
