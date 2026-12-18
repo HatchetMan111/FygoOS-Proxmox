@@ -72,6 +72,7 @@ DRY_RUN="${DRY_RUN:-0}"                # 1 = nur Befehle zeigen
 YES="${YES:-0}"                        # 1 = keine Rückfragen (unattended). Default: bei TTY interaktiv abfragen
 DOCTOR="${DOCTOR:-0}"                  # 1 = nur Diagnose einer bestehenden VM (mit --vmid), keine Neuinstallation
 FIX="${FIX:-0}"                        # 1 = in Verbindung mit --doctor: gefundene Probleme automatisch beheben
+FORCE="${FORCE:-0}"                    # 1 = Storage-Platzprüfung überspringen (RISIKO: Thin-Pool kann vollaufen)
 LOG="/tmp/fygoos-install-$(date +%Y%m%d-%H%M%S).log"
 TMPDIR_WORK="/var/tmp/fygoos-install"
 
@@ -115,6 +116,93 @@ ensure_pkg() { # ensure_pkg <tool> <paket> – installiert fehlende Tools automa
   return 1
 }
 
+# ---------- Storage-/Platz-Helfer (schützt vor vollem Thin-Pool) ----------
+storage_supports_images() { # storage_supports_images <storage> – unterstützt die Storage VM-Disks (content images)?
+  pvesh get "/storage/$1" --output-format json 2>/dev/null \
+    | sed -n 's/.*"content":"\([^"]*\)".*/\1/p' \
+    | tr ',' '\n' | grep -qx images
+}
+storage_available_kib() { # storage_available_kib <storage> – freie KiB laut pvesm (leer = unbekannt)
+  pvesm status --storage "$1" 2>/dev/null | awk -v s="$1" '$1==s {print $6; exit}' || true
+}
+storage_type_of() { # storage_type_of <storage>
+  pvesm status --storage "$1" 2>/dev/null | awk -v s="$1" '$1==s {print $2; exit}' || true
+}
+storage_candidates_images() { # aktive Storages mit images-Content, Wunschreihenfolge zuerst
+  local all pref
+  all="$(pvesm status --content images 2>/dev/null | awk 'NR>1 && $3=="active" {print $1}' || true)"
+  for pref in local-lvm local-zfs local; do
+    if printf '%s\n' "$all" | grep -qx "$pref"; then printf '%s\n' "$pref"; fi
+  done
+  printf '%s\n' "$all" | grep -vxE 'local-lvm|local-zfs|local' || true
+  return 0
+}
+kib_to_gib() { # kib_to_gib <kib> – lesbare GiB-Angabe
+  awk -v k="${1:-}" 'BEGIN { if (k == "" || k+0 <= 0) printf "?"; else printf "%.1f", k/1048576 }'
+}
+free_kib_of() { # free_kib_of <pfad> – freie KiB auf dem Dateisystem des Pfads
+  df -Pk "$1" 2>/dev/null | awk 'NR==2 {print $4}' || true
+}
+raw_size_of() { stat -c%s "$1" 2>/dev/null || echo 0; }
+zip_raw_size() { # zip_raw_size <zip> – unkomprimierte Größe des Image-Eintrags in Bytes (leer = unbekannt)
+  unzip -l "$1" 2>/dev/null | awk '$4 ~ /\.(bin|img|raw)$/ {print $1; exit}' || true
+}
+xz_raw_size() { # xz_raw_size <xz> – unkomprimierte Größe in Bytes (leer = unbekannt)
+  xz --robot --list "$1" 2>/dev/null | awk -F'\t' '$1=="file" {print $5; exit}' || true
+}
+check_storage_space() { # check_storage_space <raw-datei> – schützt Thin-Pools vor 100 %; setzt bei Auto ggf. STORAGE um
+  local raw_file="$1" bytes need_kib free_kib cand picked="" list
+  bytes="$(raw_size_of "$raw_file")"
+  if [ "${bytes:-0}" -le 0 ]; then
+    warn "Image-Größe nicht ermittelbar – Platzprüfung übersprungen."
+    return 0
+  fi
+  need_kib=$(( (bytes + 1023) / 1024 ))
+  need_kib=$(( need_kib + need_kib / 20 ))   # 5 % Puffer für Metadaten/Rundung
+  if [ "${FORCE:-0}" = "1" ]; then
+    warn "Platzprüfung per FORCE=1 übersprungen – Achtung: Storage kann vollaufen (Thin-Pool!), Risiko liegt bei dir."
+    return 0
+  fi
+  free_kib="$(storage_available_kib "$STORAGE" || true)"
+  if storage_supports_images "$STORAGE" && [ -n "${free_kib:-}" ] && [ "$free_kib" -ge "$need_kib" ]; then
+    log "Platzprüfung: $STORAGE hat $(kib_to_gib "$free_kib") GB frei, Image braucht $(kib_to_gib "$need_kib") GB – ok."
+    return 0
+  fi
+  if [ "${STORAGE_AUTO:-0}" = "1" ]; then
+    while IFS= read -r cand; do
+      [ -n "$cand" ] || continue
+      [ "$cand" = "$STORAGE" ] && continue
+      free_kib="$(storage_available_kib "$cand" || true)"
+      if storage_supports_images "$cand" && [ -n "${free_kib:-}" ] && [ "$free_kib" -ge "$need_kib" ]; then
+        picked="$cand"; break
+      fi
+    done <<< "$(storage_candidates_images)"
+    if [ -n "$picked" ]; then
+      warn "Storage '$STORAGE' hat zu wenig Platz (frei: $(kib_to_gib "$(storage_available_kib "$STORAGE" || true)") GB, Image braucht $(kib_to_gib "$need_kib") GB) – weiche automatisch auf '$picked' aus."
+      STORAGE="$picked"
+      log "Storage (Auto-Auswahl nach Platzprüfung): $STORAGE"
+      return 0
+    fi
+  fi
+  echo "[XX] Ziel-Storage '$STORAGE' kann das Image nicht aufnehmen: Image braucht $(kib_to_gib "$need_kib") GB, frei sind $(kib_to_gib "$(storage_available_kib "$STORAGE" || true)") GB ($(storage_type_of "$STORAGE" || echo '?'))." | tee -a "$LOG" >&2
+  list="$(storage_candidates_images || true)"
+  if [ -n "$list" ]; then
+    echo "  Aktive Storages mit images-Content:" | tee -a "$LOG" >&2
+    while IFS= read -r cand; do
+      [ -n "$cand" ] || continue
+      printf '    %-14s %-8s frei: %6s GB\n' "$cand" "$(storage_type_of "$cand")" "$(kib_to_gib "$(storage_available_kib "$cand" || true)")" | tee -a "$LOG" >&2
+    done <<< "$list"
+  else
+    echo "  Keine aktive Storage mit images-Content gefunden (z. B. hat 'local' oft nur iso/vztmpl/backup)." | tee -a "$LOG" >&2
+  fi
+  echo "  Abhilfe:" | tee -a "$LOG" >&2
+  echo "    - Thin-Pool entlasten (alte/gestoppte VMs & LXCs prüfen, qm destroy <id> --purge)" | tee -a "$LOG" >&2
+  echo "    - anderes Storage mit genug Platz wählen: --storage <name>" | tee -a "$LOG" >&2
+  echo "    - images-Content bei einer Dir-Storage aktivieren (z. B. local) und dort installieren" | tee -a "$LOG" >&2
+  echo "    - Notfall (auf eigenes Risiko, kann den Thin-Pool füllen): FORCE=1 ..." | tee -a "$LOG" >&2
+  exit 1
+}
+
 usage() { cat <<'EOF'
 FygoOS (ehem. FydeOS) als VM auf Proxmox VE – Einzeiler-Installer.
 
@@ -142,6 +230,7 @@ Steuerung:
   --doctor             bestehende VM nur diagnostizieren (braucht --vmid; prüft RAM/efidisk/
                        serial0/ESP-Patches, liest Kernel-Log seriell, gibt Fix-Befehle aus)
   --fix                nur mit --doctor: gefundene Probleme automatisch beheben
+  --force              Storage-Platzprüfung überspringen (Achtung: voller Thin-Pool möglich)
   -h|--help            diese Hilfe
 
 Ohne --yes fragt das Script bei TTY zu Beginn ab (VMID, Name, Kerne, RAM, Disk,
@@ -180,6 +269,7 @@ while [ $# -gt 0 ]; do
     --dry-run) DRY_RUN="1"; shift;;
     --doctor) DOCTOR="1"; shift;;
     --fix) FIX="1"; shift;;
+    --force) FORCE="1"; shift;;
     --yes|-y) YES="1"; shift;;
     --debug) DEBUG="1"; set -x; shift;;
     -h|--help) usage; exit 0;;
@@ -624,10 +714,16 @@ if [ -z "$VMID" ]; then
 fi
 
 # ---------- Storage Auto-Erkennung ----------
+STORAGE_AUTO=0
 if [ -z "$STORAGE" ]; then
-  for cand in local-lvm local-zfs local; do
-    if pvesm status --storage "$cand" >/dev/null 2>&1; then STORAGE="$cand"; break; fi
-  done
+  STORAGE_AUTO=1
+  # Bevorzugt aktive Storages mit images-Content (ohne die kann qm disk import nicht arbeiten).
+  STORAGE="$(storage_candidates_images | head -n1 || true)"
+  if [ -z "$STORAGE" ]; then
+    for cand in local-lvm local-zfs local; do
+      if pvesm status --storage "$cand" >/dev/null 2>&1; then STORAGE="$cand"; break; fi
+    done
+  fi
   if [ -z "$STORAGE" ]; then
     STORAGE="$(pvesm status 2>/dev/null | awk 'NR>1 && $1!="Name" && $1!="" {print $1}' | head -n1)"
   fi
@@ -674,7 +770,8 @@ if [ "${YES:-0}" != "1" ] && [ -t 0 ]; then
   is_num "$RAM" || { warn "Keine Zahl – nehme $_d."; RAM="$_d"; }
   _d="$DISK"; ask DISK "Disk in GB (min. 20, Thin-Pool beachten!)" "$DISK"
   is_num "$DISK" || { warn "Keine Zahl – nehme $_d."; DISK="$_d"; }
-  ask STORAGE "Storage" "$STORAGE"
+  _d="$STORAGE"; ask STORAGE "Storage" "$STORAGE"
+  [ "$STORAGE" = "$_d" ] || STORAGE_AUTO=0   # manuell geändert = nicht mehr automatisch umschwenken
   ask BRIDGE "Bridge" "$BRIDGE"
   _d="$VARIANT"; ask VARIANT "Variante (auto|apu|iris|slim|legacy)" "$VARIANT"
   case "$VARIANT" in auto|apu|iris|slim|legacy) ;; *) warn "Unbekannt – nehme $_d."; VARIANT="$_d";; esac
@@ -844,6 +941,18 @@ if [ -n "${ZIP_FILE:-}" ]; then
     ok "Image-ZIP vorhanden (Dry-Run, keine Prüfung): $ZIP_FILE"
   elif unzip -l "$ZIP_FILE" >/dev/null 2>>"$LOG"; then
     ok "Image-ZIP bereits vorhanden und Struktur ok: $ZIP_FILE"
+    if [ -n "${EXPECT_SHA:-}" ]; then
+      # Auch der Cache muss den SHA treffen – ein korruptes ZIP mit intaktem Zentralverzeichnis
+      # würde sonst durchrutschen und erst beim Booten auffallen.
+      GOT_SHA="$(sha256sum "$ZIP_FILE" 2>/dev/null | awk '{print $1}' || true)"
+      if [ "${GOT_SHA:-}" = "$EXPECT_SHA" ]; then
+        ok "SHA-256 stimmt (Cache): $GOT_SHA"
+      else
+        warn "SHA-256 des vorhandenen ZIP weicht ab (erwartet $EXPECT_SHA, erhalten ${GOT_SHA:-?}) – lade neu."
+        rm -f "$ZIP_FILE"
+        NEED_DL=1
+      fi
+    fi
   else
     warn "Image-ZIP unvollständig/korrupt (früherer Abbruch?) – lösche und lade neu."
     rm -f "$ZIP_FILE"
@@ -877,14 +986,44 @@ if [ -n "${ZIP_FILE:-}" ]; then
   if [ "$DRY_RUN" = "1" ]; then
     echo "[DRY] unzip -o $ZIP_FILE -d $TMPDIR_WORK  # .bin -> $RAW_FILE"
   else
+    EXPECT_RAW_SIZE="$(zip_raw_size "$ZIP_FILE")"
+    [ -n "${EXPECT_RAW_SIZE:-}" ] || warn "Eintragsgröße im ZIP nicht lesbar – Vollständigkeitsprüfung nur über unzip-Exit."
+    CUR_SIZE="$(raw_size_of "$RAW_FILE")"
+    if [ -s "$RAW_FILE" ]; then
+      # Frühere Abbrüche hinterlassen ein angeschnittenes .bin – das würde sonst als
+      # "schon entpackt" durchgehen und als kaputte Disk importiert (Livefall: 884 MB von 7,3 GB).
+      if [ -z "${EXPECT_RAW_SIZE:-}" ] || [ "$CUR_SIZE" = "$EXPECT_RAW_SIZE" ]; then
+        ok "Entpacktes Image vorhanden: $RAW_FILE ($CUR_SIZE Bytes)."
+      else
+        warn "Entpacktes Image unvollständig ($CUR_SIZE von $EXPECT_RAW_SIZE Bytes – früherer Abbruch) – lösche und entpacke neu."
+        rm -f "$RAW_FILE"
+      fi
+    fi
     if [ ! -s "$RAW_FILE" ]; then
+      if [ -n "${EXPECT_RAW_SIZE:-}" ]; then
+        NEED_RAW_KIB=$(( (EXPECT_RAW_SIZE + 1023) / 1024 + 262144 ))  # +256 MB Puffer
+        FREE_WORK_KIB="$(free_kib_of "$TMPDIR_WORK" || true)"
+        if [ -n "${FREE_WORK_KIB:-}" ] && [ "$FREE_WORK_KIB" -lt "$NEED_RAW_KIB" ]; then
+          echo "[XX] Zu wenig Platz in $TMPDIR_WORK: $(kib_to_gib "$FREE_WORK_KIB") GB frei, Entpacken braucht $(kib_to_gib "$NEED_RAW_KIB") GB." | tee -a "$LOG" >&2
+          echo "[XX] Platz schaffen (z. B. alte Dateien in /var/tmp löschen) und Installer erneut starten – das ZIP bleibt erhalten." | tee -a "$LOG" >&2
+          exit 1
+        fi
+      fi
       log "Entpacke ZIP ($ZIP_FILE, dauert) ..."
-      unzip -o "$ZIP_FILE" -d "$TMPDIR_WORK" 2>&1 | tee -a "$LOG"
+      rm -f "$RAW_FILE"
+      if ! unzip -o "$ZIP_FILE" -d "$TMPDIR_WORK" 2>&1 | tee -a "$LOG"; then
+        rm -f "$RAW_FILE"
+        echo "[XX] Entpacken fehlgeschlagen – unvollständiges $RAW_FILE gelöscht, ZIP bleibt für den nächsten Versuch." | tee -a "$LOG" >&2
+        exit 1
+      fi
       FOUND_BIN="$(find "$TMPDIR_WORK" -maxdepth 1 \( -name '*.bin' -o -name '*.img' -o -name '*.raw' \) -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -n1 | cut -d' ' -f2- || true)"
       [ -n "${FOUND_BIN:-}" ] || { echo "[XX] Kein .bin/.img/.raw im ZIP gefunden (unzip -l $ZIP_FILE prüfen)." >&2; exit 1; }
       [ "$FOUND_BIN" = "$RAW_FILE" ] || mv "$FOUND_BIN" "$RAW_FILE"
-    else
-      ok "Entpacktes Image vorhanden: $RAW_FILE"
+      if [ -n "${EXPECT_RAW_SIZE:-}" ] && [ "$(raw_size_of "$RAW_FILE")" != "$EXPECT_RAW_SIZE" ]; then
+        echo "[XX] Entpacktes Image hat $(raw_size_of "$RAW_FILE") statt $EXPECT_RAW_SIZE Bytes – lösche $RAW_FILE (ZIP bleibt)." | tee -a "$LOG" >&2
+        rm -f "$RAW_FILE"
+        exit 1
+      fi
     fi
     log "Image-Typ: $(file -b "$RAW_FILE" 2>/dev/null || echo unbekannt)"
     sha256sum "$RAW_FILE" 2>/dev/null | tee -a "$LOG" || true
@@ -914,11 +1053,38 @@ elif [ -n "${XZ_FILE:-}" ]; then
       echo "[XX] Bitte Installer erneut starten – das Archiv wird neu geladen." >&2
       exit 1
     fi
+    EXPECT_RAW_SIZE="$(xz_raw_size "$XZ_FILE")"
+    CUR_SIZE="$(raw_size_of "$RAW_FILE")"
+    if [ -s "$RAW_FILE" ]; then
+      if [ -z "${EXPECT_RAW_SIZE:-}" ] || [ "$CUR_SIZE" = "$EXPECT_RAW_SIZE" ]; then
+        ok "Entpacktes Image vorhanden: $RAW_FILE ($CUR_SIZE Bytes)."
+      else
+        warn "Entpacktes Image unvollständig ($CUR_SIZE von $EXPECT_RAW_SIZE Bytes – früherer Abbruch) – lösche und entpacke neu."
+        rm -f "$RAW_FILE"
+      fi
+    fi
     if [ ! -s "$RAW_FILE" ]; then
+      if [ -n "${EXPECT_RAW_SIZE:-}" ]; then
+        NEED_RAW_KIB=$(( (EXPECT_RAW_SIZE + 1023) / 1024 + 262144 ))  # +256 MB Puffer
+        FREE_WORK_KIB="$(free_kib_of "$TMPDIR_WORK" || true)"
+        if [ -n "${FREE_WORK_KIB:-}" ] && [ "$FREE_WORK_KIB" -lt "$NEED_RAW_KIB" ]; then
+          echo "[XX] Zu wenig Platz in $TMPDIR_WORK: $(kib_to_gib "$FREE_WORK_KIB") GB frei, Entpacken braucht $(kib_to_gib "$NEED_RAW_KIB") GB." | tee -a "$LOG" >&2
+          echo "[XX] Platz schaffen und Installer erneut starten – das xz-Archiv bleibt erhalten." | tee -a "$LOG" >&2
+          exit 1
+        fi
+      fi
       log "Entpacke ($XZ_FILE -> $RAW_FILE, ~7 GB, dauert) ..."
-      xz -dkf "$XZ_FILE" 2>&1 | tee -a "$LOG"
-    else
-      ok "Entpacktes Image vorhanden: $RAW_FILE"
+      rm -f "$RAW_FILE"
+      if ! xz -dkf "$XZ_FILE" 2>&1 | tee -a "$LOG"; then
+        rm -f "$RAW_FILE"
+        echo "[XX] Entpacken fehlgeschlagen – unvollständiges $RAW_FILE gelöscht, xz-Archiv bleibt." | tee -a "$LOG" >&2
+        exit 1
+      fi
+      if [ -n "${EXPECT_RAW_SIZE:-}" ] && [ "$(raw_size_of "$RAW_FILE")" != "$EXPECT_RAW_SIZE" ]; then
+        echo "[XX] Entpacktes Image hat $(raw_size_of "$RAW_FILE") statt $EXPECT_RAW_SIZE Bytes – lösche $RAW_FILE." | tee -a "$LOG" >&2
+        rm -f "$RAW_FILE"
+        exit 1
+      fi
     fi
     log "Image-Typ: $(file -b "$RAW_FILE" 2>/dev/null || echo unbekannt)"
     sha256sum "$RAW_FILE" 2>/dev/null | tee -a "$LOG" || true
@@ -938,6 +1104,12 @@ else
   else
     ok "Image bereits vorhanden: $RAW_FILE"
   fi
+fi
+
+# Platzprüfung VOR qm create: ein voller Thin-Pool würde sonst beim Import die
+# laufenden VMs/LXCs mit in den IO-Stillstand reißen (queue_if_no_space).
+if [ "$DRY_RUN" != "1" ]; then
+  check_storage_space "$RAW_FILE"
 fi
 
 # VMID direkt vor dem Anlegen ERNEUT prüfen: Zwischen nextid und hier liegt der

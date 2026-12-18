@@ -31,32 +31,37 @@ bash fygoos.sh --yes   # keine Rückfragen (unattended, Defaults/ENV/Flags)
 
 Ohne `--yes` fragt das Script am Terminal alles ab (Community-Scripts-Stil, Enter = Default): VMID, Name, vCPU, **RAM**, **Disk**, Storage, Bridge, Variante, NIC, Boot-Disk, Firmware, Grafik, serielle Konsole und Headless — vorher zeigt es die **Thin-Pool-Füllstände** (`Data% über ~85% = kritisch`, Lehre aus einem vollgelaufenen `pve/data`) und den Bedarf (32 GB Thin-Volume als Default + ~8 GB Download-Cache). Mit `n` bei „Installieren?" brichst du ohne Änderung ab. Ohne TTY (z. B. curl-Pipe) läuft es automatisch mit Defaults weiter.
 
+Die **Platzprüfung** läuft auch mit `--yes`: Vor `qm create` wird die echte Größe des entpackten Images gegen den freien Platz der Ziel-Storage geprüft (samt 5 % Puffer). Reicht der Platz nicht, weicht das Script bei Auto-Auswahl automatisch auf ein anderes aktives Storage mit `images`-Content und genug Platz aus (z. B. `local`, wenn dort `images` aktiviert ist) — sonst bricht es mit einer Kandidatenliste (frei vs. Bedarf) ab, **bevor** eine VM angelegt oder ein voller Thin-Pool riskiert wird. `FORCE=1` überspringt die Prüfung auf eigenes Risiko.
+
 ```bash
 VMID=200 CORES=4 RAM=8192 DISK=64 bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/FygoOS-Proxmox/main/install/fygoos.sh)"
 bash fygoos.sh --vmid 200 --cores 4 --memory 8192 --disk 64 --storage local-lvm --bridge vmbr0 --image-url https://download.fydeos.io/PFAD/zu/image.bin.zip
 bash fygoos.sh --dry-run   # ändert nichts, zeigt nur qm-Befehle
 bash fygoos.sh --debug     # = bash -x, komplette Fehlermeldungskette + Log unter /tmp/fygoos-install-*.log
 bash fygoos.sh --no-start  # nur anlegen, nicht starten
+FORCE=1 bash fygoos.sh     # Platzprüfung der Storage überspringen (nur mit Grund, Thin-Pool-Risiko!)
 ```
 
 | Eigenschaft | Wert |
 |---|---|
 | VM-Name | `fygoos` |
 | Zweck | FygoOS/FydeOS als Desktop-VM (ChromeOS-artig, inkl. Android-/Linux-Support) |
-| Image | FydeOS-for-PC **v23** per `VARIANT`: `auto` (Default, `lscpu`: AMD→`apu`, Celeron/Pentium→`iris` (UHD 600 = Gen9), sonst Intel→`iris`), dazu SHA-256-Prüfung nach Download. `slim` nur explizit wählen (hängt auf manchen QEMU-Hosts schon im Bootloader – Livefall). `legacy` nur mit eigener `--image-url` (`.bin.zip` manuell laden, per `scp` nach `/var/tmp`, dann `IMAGE_URL=file:///var/tmp/<datei>.bin.zip`) – eigene URL schlägt die Variante immer |
+| Image | FydeOS-for-PC **v23** per `VARIANT`: `auto` (Default, `lscpu`: AMD→`apu`, Celeron/Pentium→`iris` (UHD 600 = Gen9), sonst Intel→`iris`), dazu SHA-256-Prüfung nach Download **und** bei bereits vorhandenem ZIP-Cache. `slim` nur explizit wählen (hängt auf manchen QEMU-Hosts schon im Bootloader – Livefall). `legacy` nur mit eigener `--image-url` (`.bin.zip` manuell laden, per `scp` nach `/var/tmp`, dann `IMAGE_URL=file:///var/tmp/<datei>.bin.zip`) – eigene URL schlägt die Variante immer |
 | Image-Format | v23 `.bin.zip` (per `unzip`, inkl. SHA-256-Prüfung); eigene `.img.xz`-URL entpackt per `xz -d` – **kein** `.ova` (nur VMware, bootet unter KVM meist nicht) |
 | Standard-Ressourcen | 4 vCPU (Typ `host`) / 8192 MB RAM / 32 GB Disk (RAM bewusst hoch: 2 GB = Reboot-Loop, 4096 teils Hänger) |
 | NIC | `virtio` (Default), Fallback `--nic e1000` falls die VM kein Netz bekommt |
 | VMID | immer die **nächste freie ID** (`pvesh get /cluster/nextid`), außer `--vmid` gesetzt |
+| Storage | Auto-Auswahl: erstes aktives Storage mit `images`-Content und genug Platz (`local-lvm` → `local-zfs` → `local` → weitere); bei Platzmangel automatischer Ausweich auf das nächste passende Storage, sonst Abbruch mit Kandidatenliste; `--storage <name>` erzwingt eine Storage, `FORCE=1` überspringt die Platzprüfung |
 | BIOS / Disk | UEFI (`ovmf` + efidisk **ohne** Secure-Boot-Keys: `pre-enrolled-keys=0`, FydeOS-GRUB ist unsigniert), Bootdisk `sata0`, `onboot: 1` (reboot-sicher) |
 
 Das Skript (`set -euo pipefail`, `trap ERR` mit Befehl+Zeile+Exit-Code) installiert fehlende Helfer (`curl`/`xz`/`unzip`/`kpartx`/`sgdisk`/`socat`) bei Bedarf automatisch per apt nach:
-1. prüft root/`qm`/`pvesh`/`pvesm`, nimmt die nächste freie VMID, erkennt Storage (`local-lvm` > `local-zfs` > `local`) und Bridge (`vmbr0`),
+1. prüft root/`qm`/`pvesh`/`pvesm`, nimmt die nächste freie VMID, erkennt Storage (`local-lvm` > `local-zfs` > `local`, bevorzugt aktive Storages mit `images`-Content) und Bridge (`vmbr0`),
 2. löst die Variante auf (`auto` per `lscpu`: AMD→`apu`, Celeron/Pentium→`iris`, sonst Intel→`iris`; eigene `--image-url` gewinnt immer) und prüft die URL per Preflight **vor** `qm create` (`file://`-Pfade werden im Dateisystem geprüft),
-3. **lädt und entpackt das Image vor der VM-Erstellung** (`.bin.zip` per `unzip` mit SHA-256-Hartprüfung, `.img.xz` per `xz -d` mit `xz -t`, unkomprimierte `.img/.raw/.bin` direkt) – ein kaputter Download hinterlässt keine VM-Leiche,
-4. erstellt die VM (`ostype l26`, `cpu host`, UEFI+efidisk ohne Secure-Boot-Keys, Netz je nach `--nic`, `vga std`, Guest-Agent aus, `onboot: 1`) und importiert die Disk per `qm disk import` als Bootdisk (Default `sata0`, Boot-Order gesetzt, auf Zielgröße erweitert),
-5. **GRUB-/syslinux-Tweak** (Default an, `--no-grub-tweak` zum Abschalten): mappt die ESP per `kpartx` **gerätespezifisch** (kein globales `blkid`-Greppen – keine fremde EFI-Partition wird getroffen), sichert `grub.cfg` + `syslinux/*.cfg` als `*.orig` (ohne Überschreiben) und ersetzt `i915.modeset=1` durch `i915.modeset=0 nomodeset` (QEMU hat keine Intel-GPU; dm-verity bleibt unangetastet – der syslinux-Teil ist der SeaBIOS-Bootpfad) – best-effort, bricht die Installation bei Fehlern nicht ab; der tatsächliche Patch-Status steht in der Schlussbilanz,
-6. verifiziert `qm config` (Bootdisk vorhanden; `onboot` wird bei Fehlen nachgesetzt statt nur behauptet) und `qm status` (running), liest mit dem **Boot-Watch** ab dem Start 65 s Kernel-Log seriell ein und wertet es aus (Standard an; mit `SERIAL_CONSOLE=0` aus) und sucht bis 90 s per ARP die DHCP-IP – bekannte Fehlermuster bekommen die Fix-Befehle direkt ins Terminal gedruckt.
+3. **lädt und entpackt das Image vor der VM-Erstellung** (`.bin.zip` per `unzip` mit SHA-256-Hartprüfung – auch für den ZIP-Cache –, `.img.xz` per `xz -d` mit `xz -t`, unkomprimierte `.img/.raw/.bin` direkt). Ein abgebrochenes Entpacken wird erkannt: Die entpackte Datei muss exakt der Eintragsgröße im Archiv entsprechen, sonst wird sie gelöscht und neu entpackt (kein Import eines angeschnittenen Images); vorher prüft das Script den freien Platz in `/var/tmp` – ein kaputter Download hinterlässt keine VM-Leiche,
+4. **Platzprüfung der Ziel-Storage** gegen die echte Image-Größe (+5 % Puffer, `FORCE=1` überspringt): reicht der Platz nicht, weicht die Auto-Auswahl auf das nächste aktive Storage mit `images`-Content und genug Platz aus; sonst Abbruch mit Kandidatenliste, bevor eine VM entsteht oder ein Thin-Pool vollläuft,
+5. erstellt die VM (`ostype l26`, `cpu host`, UEFI+efidisk ohne Secure-Boot-Keys, Netz je nach `--nic`, `vga std`, Guest-Agent aus, `onboot: 1`) und importiert die Disk per `qm disk import` als Bootdisk (Default `sata0`, Boot-Order gesetzt, auf Zielgröße erweitert),
+6. **GRUB-/syslinux-Tweak** (Default an, `--no-grub-tweak` zum Abschalten): mappt die ESP per `kpartx` **gerätespezifisch** (kein globales `blkid`-Greppen – keine fremde EFI-Partition wird getroffen), sichert `grub.cfg` + `syslinux/*.cfg` als `*.orig` (ohne Überschreiben) und ersetzt `i915.modeset=1` durch `i915.modeset=0 nomodeset` (QEMU hat keine Intel-GPU; dm-verity bleibt unangetastet – der syslinux-Teil ist der SeaBIOS-Bootpfad) – best-effort, bricht die Installation bei Fehlern nicht ab; der tatsächliche Patch-Status steht in der Schlussbilanz,
+7. verifiziert `qm config` (Bootdisk vorhanden; `onboot` wird bei Fehlen nachgesetzt statt nur behauptet) und `qm status` (running), liest mit dem **Boot-Watch** ab dem Start 65 s Kernel-Log seriell ein und wertet es aus (Standard an; mit `SERIAL_CONSOLE=0` aus) und sucht bis 90 s per ARP die DHCP-IP – bekannte Fehlermuster bekommen die Fix-Befehle direkt ins Terminal gedruckt.
 
 ## Kernel hängt? Serial-Console-Debug
 
@@ -68,6 +73,22 @@ timeout 60 socat - UNIX-CONNECT:/var/run/qemu-server/<VMID>.serial
 ```
 
 Das hängt `console=tty0 console=ttyS0,115200n8` an alle syslinux-`append`-Zeilen **und** die Kernel-Zeilen in `grub.cfg` (idempotent: kein Doppel-Eintrag) und legt `serial0` an – das Kernel-Log erscheint dadurch **parallel im noVNC und per `qm terminal`** (nur ttyS0 allein würde noVNC schwarz lassen und wie ein Hänger wirken). Direkt nach dem Start liest ein **Boot-Watch** 60 s Kernel-Log und wertet es aus: bei `Waiting for root device`, Kernel-Panic oder stummer Konsole stehen die passenden Fix-Befehle sofort im Terminal.
+
+## Storage voll? Platzprüfung, Auto-Ausweich und Aufräumen
+
+Der Installer prüft vor `qm create` die echte Größe des entpackten Images gegen den freien Platz der Ziel-Storage (5 % Puffer):
+
+- **Auto-Auswahl (`--storage` nicht gesetzt):** Reicht der Platz nicht, sucht das Script ein anderes aktives Storage mit `images`-Content (Reihenfolge `local-lvm` → `local-zfs` → `local` → weitere) und weicht automatisch aus – mit klarer Log-Zeile, welches Storage warum genommen wurde. Beispiel: `local-lvm` ist zu voll (95 %+), `local` hat `images`-Content und genug Platz → die VM landet auf `local`.
+- **Kein Storage mit genug Platz:** Abbruch mit Kandidatenliste (frei vs. Bedarf), **bevor** eine VM angelegt wird. Das heruntergeladene/entpackte Image bleibt in `/var/tmp/fygoos-install` zwischengespeichert; nach dem Platzschaffen einfach neu starten (Cache wird per SHA-256 bzw. Eintragsgröße geprüft und wiederverwendet).
+- **`--storage` explizit gesetzt:** Kein stiller Ausweich – Abbruch mit derselben Meldung. `FORCE=1` (oder `--force`) überspringt die Platzprüfung auf eigenes Risiko (kann einen Thin-Pool füllen und laufende VMs/LXCs ausbremsen).
+- **`local` als VM-Storage nutzen:** `local` ist eine Dir-Storage auf dem Root-Dateisystem und hat standardmäßig oft keinen `images`-Content. Aktivieren und prüfen:
+  ```bash
+  pvesm set local --content iso,vztmpl,backup,snippets,rootdir,images
+  pvesm status --content images
+  ```
+  Achtung: Auf `local` teilen sich VM-Disks, LXC-Dateien und `/var/tmp` den Root-Platz – vorher `df -h /` prüfen.
+- **Thin-Pool (`local-lvm`) entlasten:** `lvs -a -o lv_name,lv_size,data_percent` zeigt die Belegung; gestoppte VMs/LXCs prüfen oder nicht mehr gebrauchte per `qm destroy <ID> --purge` entfernen. Der Installer warnt schon beim interaktiven Start, wenn `Data%` über ~85 % liegt.
+- **Abgebrochenes Entpacken:** Wurde ein früherer Lauf beim `unzip` unterbrochen (z. B. SSH getrennt), liegt ein unvollständiges `.bin` herum. Der Installer vergleicht die entpackte Datei mit der Eintragsgröße aus dem ZIP und entpackt bei Abweichung automatisch neu – vorher wurde eine 884-MB-Ruine als „fertig entpackt" importiert.
 
 ## Bestehende VM prüfen: --doctor
 
